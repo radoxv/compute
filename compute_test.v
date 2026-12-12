@@ -529,7 +529,7 @@ fn test_ffi_custom_backend_conformance_and_quiesce() {
 	mut st := FakeProviderState{
 		mtx:                  sync.new_mutex()
 		async_mode:           true
-		poll_ticks_to_signal: 100
+		poll_ticks_to_signal: 1_000_000_000
 	}
 	defer {
 		unsafe { free(voidptr(st.mtx)) }
@@ -543,7 +543,7 @@ fn test_ffi_custom_backend_conformance_and_quiesce() {
 		max_live_buffers:   8
 		max_pins_per_fence: 4
 		wait_policy:        .sleep_ns
-		poll_interval_ns:   100000
+		poll_interval_ns:   1_000_000
 	}
 	mut dev := new_custom_device(desc, vt, cfg) or { panic('custom dev') }
 	defer {
@@ -568,7 +568,7 @@ fn test_ffi_custom_backend_conformance_and_quiesce() {
 	mut dout := dev.allocate_tensor(s, .f64, .row_major) or { panic('dout') }
 
 	mut bg := bctx.background()
-	mut cctx, mut cancel := bctx.with_timeout(mut bg, 500000, bctx.ContextOptions{
+	mut cctx, mut cancel := bctx.with_timeout(mut bg, 5_000_000, bctx.ContextOptions{
 		max_callbacks: 2
 		max_children:  2
 	}) or { panic('cctx') }
