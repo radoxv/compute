@@ -20,9 +20,9 @@ waiver.
 ## Current Contract Status
 
 `.drift/config.toml` and all 5 contracts in `.drift/contracts/compute-*.toml`
-(54 cases total) are drafted under schema `0.3` pending explicit owner review
-and approval (`drift approve`). Once approved and bound against the vendored
-MIT V bridge in `tools/drift/bridges/drift_v/` (`make bridge-provenance`),
-local proof verification runs via `make drift-check` and `make drift-gate`.
-Protected upstream CI workflows and owner-authenticated CLI digests
-(`tools/drift/cli.sha256`) remain governed by `docs/governance.md`.
+(54 cases total) are owner-approved under schema `0.3` and verified locally via
+`make drift-check` and `make drift-gate` (including contract-mutant
+discrimination) against the vendored MIT V bridge in
+`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected upstream
+CI workflows and owner-authenticated CLI digests (`tools/drift/cli.sha256`)
+remain governed by `docs/governance.md`.

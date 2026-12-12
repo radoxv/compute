@@ -38,7 +38,6 @@ ALLOWED_RUNTIME_IMPORTS = {
         'tensor',
         'math',
         'sync',
-        'sync.stdatomic',
         'time',
     },
     'compute.plan': {

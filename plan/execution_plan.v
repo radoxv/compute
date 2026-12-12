@@ -1,9 +1,13 @@
 module plan
 
 import base.context as bctx
+import base.errors
 import base.resources
 import compute
 import kernels
+import kernels.cpu
+import math
+import memory
 import tensor
 
 // CompileConfig configures numeric, fusion, transfer, device-selection, and memory-planning policies.
@@ -20,7 +24,15 @@ pub:
 
 // validate verifies that all policies and MemoryPlannerConfig in c are explicitly set and valid.
 pub fn (c CompileConfig) validate() ! {
-	return plan_unimplemented_err()
+	if c.fp_mode == .unset || c.nan_policy == .unset || c.fusion_policy == .unset
+		|| c.transfer_policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset policy in CompileConfig')
+	}
+	c.selection.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid selection options in CompileConfig')
+	}
+	c.memory_config.validate()!
 }
 
 // PlanStep describes one scheduled, device-placed, memory-assigned operation in an ExecutionPlan.
@@ -86,14 +98,745 @@ mut:
 	node_steps []int
 }
 
+struct TransferEntry {
+	src_id  int
+	dev     tensor.Device
+	xfer_id int
+}
+
+fn translate_compute_err(err IError) IError {
+	code := errors.code_of(err)
+	cat := errors.category_of(err)
+	errors.destroy_error(err)
+	if code == compute.err_capability_missing || code == compute.err_not_found
+		|| code == compute.err_unsupported_device || cat == .unsupported || cat == .not_found {
+		return errors.new_literal(err_capability_missing, .unsupported, 'no capable device for workload')
+	}
+	if code == compute.err_overflow {
+		return errors.new_literal(err_overflow, .invalid_input, 'cost calculation overflow')
+	}
+	if code == compute.err_nan_or_inf {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value in cost profile')
+	}
+	if code == compute.err_limit_exceeded || cat == .limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resource limit exceeded')
+	}
+	return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid device selection or profile')
+}
+
+fn translate_ctx_err(err IError) IError {
+	cat := errors.category_of(err)
+	errors.destroy_error(err)
+	if cat == .canceled {
+		return errors.new_literal(err_canceled, .canceled, 'execution canceled by context')
+	}
+	if cat == .timeout {
+		return errors.new_literal(err_timeout, .timeout, 'execution timed out by context')
+	}
+	return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized execution context')
+}
+
+fn translate_budget_err(err IError) IError {
+	cat := errors.category_of(err)
+	errors.destroy_error(err)
+	if cat == .limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workspace allocation exceeds budget')
+	}
+	return errors.new_literal(err_execution_failed, .unavailable, 'workspace allocation failed')
+}
+
+fn translate_exec_err(err IError) IError {
+	cat := errors.category_of(err)
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	if cat == .canceled {
+		return errors.new_literal(err_canceled, .canceled, 'execution canceled')
+	}
+	if cat == .timeout {
+		return errors.new_literal(err_timeout, .timeout, 'execution timed out')
+	}
+	if code == tensor.err_limit_exceeded || cat == .limit_exceeded {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'execution budget exceeded')
+	}
+	if code == tensor.err_nan_or_inf || code == kernels.err_nan_or_inf {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite value during execution')
+	}
+	if code == tensor.err_shape_mismatch {
+		return errors.new_literal(err_shape_mismatch, .invalid_input, 'tensor shape mismatch during execution')
+	}
+	if code == tensor.err_dtype_mismatch {
+		return errors.new_literal(err_dtype_mismatch, .invalid_input, 'tensor dtype mismatch during execution')
+	}
+	if code == tensor.err_overlap_denied || cat == .conflict {
+		return errors.new_literal(err_overlap_denied, .conflict, 'tensor view overlap denied')
+	}
+	if code == tensor.err_overflow || code == kernels.err_overflow {
+		return errors.new_literal(err_overflow, .invalid_input, 'numeric overflow during execution')
+	}
+	return errors.new_literal(err_execution_failed, .unavailable, 'tensor execution failed')
+}
+
+fn is_valid_matmul_bias(mm_shape tensor.Shape, bias_shape tensor.Shape) bool {
+	if mm_shape.rank() != 2 {
+		return false
+	}
+	if bias_shape.equals(mm_shape) {
+		return true
+	}
+	m := mm_shape.dim(0) or {
+		errors.destroy_error(err)
+		return false
+	}
+	n := mm_shape.dim(1) or {
+		errors.destroy_error(err)
+		return false
+	}
+	_ = m
+	if bias_shape.rank() == 1 {
+		b0 := bias_shape.dim(0) or {
+			errors.destroy_error(err)
+			return false
+		}
+		return b0 == n
+	}
+	if bias_shape.rank() == 2 {
+		b0 := bias_shape.dim(0) or {
+			errors.destroy_error(err)
+			return false
+		}
+		b1 := bias_shape.dim(1) or {
+			errors.destroy_error(err)
+			return false
+		}
+		return b0 == 1 && b1 == n
+	}
+	return false
+}
+
+fn dtype_cap(dt tensor.DType) u64 {
+	return match dt {
+		.f64 { compute.cap_f64 }
+		.f32 { compute.cap_f32 }
+		.i64 { compute.cap_i64 }
+		.i32 { compute.cap_i32 }
+		.i8 { compute.cap_i8 }
+		else { u64(0) }
+	}
+}
+
+fn build_workload_for_node(wnodes []GraphNode, placed_dev []tensor.Device, u GraphNode) !compute.WorkloadSpec {
+	mut flops := u64(0)
+	mut mem_bytes := u.payload_size
+	mut xfer_in := u64(0)
+	mut req_caps := dtype_cap(u.dtype)
+
+	in0_n := wnodes[u.in0]
+	mem_bytes = checked_add_u64(mem_bytes, in0_n.payload_size)!
+	xfer_in = checked_add_u64(xfer_in, in0_n.payload_size)!
+	if u.input_count >= 2 && u.in1 >= 0 {
+		in1_n := wnodes[u.in1]
+		mem_bytes = checked_add_u64(mem_bytes, in1_n.payload_size)!
+		xfer_in = checked_add_u64(xfer_in, in1_n.payload_size)!
+	}
+	if u.input_count >= 3 && u.in2 >= 0 {
+		in2_n := wnodes[u.in2]
+		mem_bytes = checked_add_u64(mem_bytes, in2_n.payload_size)!
+		xfer_in = checked_add_u64(xfer_in, in2_n.payload_size)!
+	}
+
+	match u.op {
+		.matmul, .fused_matmul_add {
+			req_caps |= compute.cap_matmul
+			m := u64(in0_n.shape.dim(0) or {
+				errors.destroy_error(err)
+				0
+			})
+			k := u64(in0_n.shape.dim(1) or {
+				errors.destroy_error(err)
+				0
+			})
+			n := u64(u.shape.dim(1) or {
+				errors.destroy_error(err)
+				0
+			})
+			mn := checked_mul_u64(m, n)!
+			mnk := checked_mul_u64(mn, k)!
+			flops = checked_mul_u64(2, mnk)!
+			if u.op == .fused_matmul_add {
+				flops = checked_add_u64(flops, mn)!
+			}
+		}
+		.sum, .dot {
+			req_caps |= compute.cap_reduction
+			if u.op == .dot {
+				flops = checked_mul_u64(2, in0_n.shape.numel())!
+			} else {
+				flops = in0_n.shape.numel()
+			}
+		}
+		.axpy, .fused_scale_add {
+			req_caps |= compute.cap_elementwise
+			flops = checked_mul_u64(2, u.shape.numel())!
+		}
+		else {
+			req_caps |= compute.cap_elementwise
+			flops = u.shape.numel()
+		}
+	}
+
+	in_dev := placed_dev[u.in0]
+	out_dev := if u.is_output { tensor.cpu_device() } else { in_dev }
+	return compute.WorkloadSpec{
+		flops:                 flops
+		memory_bytes:          mem_bytes
+		transfer_in_bytes:     xfer_in
+		transfer_out_bytes:    u.payload_size
+		required_capabilities: req_caps
+		input_device:          in_dev
+		output_device:         out_dev
+		working_set_bytes:     mem_bytes
+	}
+}
+
+fn is_step_broadcast(wnodes []GraphNode, u GraphNode) bool {
+	if u.input_count < 2 || u.in0 < 0 || u.in1 < 0 {
+		return false
+	}
+	s0 := wnodes[u.in0].shape
+	s1 := wnodes[u.in1].shape
+	if !s0.equals(u.shape) || !s1.equals(u.shape) {
+		return true
+	}
+	if u.input_count >= 3 && u.in2 >= 0 {
+		if !wnodes[u.in2].shape.equals(u.shape) {
+			return true
+		}
+	}
+	return false
+}
+
 // compile compiles graph against candidate profiles, populating cache and returning a reusable ExecutionPlan.
 pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan {
-	return plan_unimplemented_err()
+	graph.validate()!
+	cfg.validate()!
+	if !cache.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized kernel cache')
+	}
+	if profiles.len == 0 {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'empty candidate profile list')
+	}
+	for i := 0; i < profiles.len; i++ {
+		profiles[i].validate() or { return translate_compute_err(err) }
+		di := profiles[i].device()
+		for j := i + 1; j < profiles.len; j++ {
+			if di.equals(profiles[j].device()) {
+				return errors.new_literal(err_invalid_policy, .invalid_input, 'duplicate device in candidate profiles')
+			}
+		}
+	}
+
+	order := topological_order(graph)!
+	defer {
+		unsafe { order.free() }
+	}
+	n := graph.nodes.len
+	mut use_count := []int{len: n, cap: n, init: 0}
+	defer {
+		unsafe { use_count.free() }
+	}
+	for u in graph.nodes {
+		if u.op == .input {
+			continue
+		}
+		if u.input_count >= 1 && u.in0 >= 0 {
+			use_count[u.in0]++
+		}
+		if u.input_count >= 2 && u.in1 >= 0 {
+			use_count[u.in1]++
+		}
+		if u.input_count >= 3 && u.in2 >= 0 {
+			use_count[u.in2]++
+		}
+	}
+
+	mut wnodes := []GraphNode{len: n, cap: n}
+	defer {
+		unsafe { wnodes.free() }
+	}
+	for i := 0; i < n; i++ {
+		wnodes[i] = graph.nodes[i]
+	}
+	mut eliminated := []bool{len: n, cap: n, init: false}
+	defer {
+		unsafe { eliminated.free() }
+	}
+
+	mut fused_count := 0
+	mut eliminated_count := 0
+	if cfg.fusion_policy != .none {
+		for nid in order {
+			u := wnodes[nid]
+			if u.op != .add || u.dtype != .f64 {
+				continue
+			}
+			lhs := wnodes[u.in0]
+			rhs := wnodes[u.in1]
+			if !eliminated[lhs.id] && lhs.op == .scale && !lhs.is_output && use_count[lhs.id] == 1
+				&& lhs.shape.equals(rhs.shape) && lhs.shape.equals(u.shape) {
+				wnodes[nid] = GraphNode{
+					id:           u.id
+					op:           .fused_scale_add
+					shape:        u.shape
+					dtype:        u.dtype
+					order:        u.order
+					device:       u.device
+					input_count:  2
+					in0:          lhs.in0
+					in1:          rhs.id
+					in2:          -1
+					scalar_f64:   lhs.scalar_f64
+					is_output:    u.is_output
+					payload_size: u.payload_size
+				}
+				eliminated[lhs.id] = true
+				fused_count++
+				eliminated_count++
+				continue
+			}
+			if !eliminated[rhs.id] && rhs.op == .scale && !rhs.is_output && use_count[rhs.id] == 1
+				&& rhs.shape.equals(lhs.shape) && rhs.shape.equals(u.shape) {
+				wnodes[nid] = GraphNode{
+					id:           u.id
+					op:           .fused_scale_add
+					shape:        u.shape
+					dtype:        u.dtype
+					order:        u.order
+					device:       u.device
+					input_count:  2
+					in0:          rhs.in0
+					in1:          lhs.id
+					in2:          -1
+					scalar_f64:   rhs.scalar_f64
+					is_output:    u.is_output
+					payload_size: u.payload_size
+				}
+				eliminated[rhs.id] = true
+				fused_count++
+				eliminated_count++
+				continue
+			}
+			if !eliminated[lhs.id] && lhs.op == .matmul && !lhs.is_output
+				&& use_count[lhs.id] == 1 && lhs.shape.equals(u.shape)
+				&& is_valid_matmul_bias(lhs.shape, rhs.shape) {
+				wnodes[nid] = GraphNode{
+					id:           u.id
+					op:           .fused_matmul_add
+					shape:        u.shape
+					dtype:        u.dtype
+					order:        u.order
+					device:       u.device
+					input_count:  3
+					in0:          lhs.in0
+					in1:          lhs.in1
+					in2:          rhs.id
+					scalar_f64:   0.0
+					is_output:    u.is_output
+					payload_size: u.payload_size
+				}
+				eliminated[lhs.id] = true
+				fused_count++
+				eliminated_count++
+				continue
+			}
+			if !eliminated[rhs.id] && rhs.op == .matmul && !rhs.is_output
+				&& use_count[rhs.id] == 1 && rhs.shape.equals(u.shape)
+				&& is_valid_matmul_bias(rhs.shape, lhs.shape) {
+				wnodes[nid] = GraphNode{
+					id:           u.id
+					op:           .fused_matmul_add
+					shape:        u.shape
+					dtype:        u.dtype
+					order:        u.order
+					device:       u.device
+					input_count:  3
+					in0:          rhs.in0
+					in1:          rhs.in1
+					in2:          lhs.id
+					scalar_f64:   0.0
+					is_output:    u.is_output
+					payload_size: u.payload_size
+				}
+				eliminated[rhs.id] = true
+				fused_count++
+				eliminated_count++
+				continue
+			}
+		}
+	}
+
+	mut placed_dev := []tensor.Device{len: n, cap: n}
+	defer {
+		unsafe { placed_dev.free() }
+	}
+	xfer_cap := if n > 0 { n * 3 } else { 1 }
+	mut xfer_cache := []TransferEntry{cap: xfer_cap}
+	defer {
+		unsafe { xfer_cache.free() }
+	}
+
+	mut ok := false
+	steps_cap := if n > 0 { n * 4 } else { 1 }
+	mut steps := []PlanStep{cap: steps_cap}
+	defer {
+		if !ok {
+			unsafe { steps.free() }
+		}
+	}
+	mut step_sigs := []KernelSignature{cap: steps_cap}
+	defer {
+		unsafe { step_sigs.free() }
+	}
+	mut step_has_sig := []bool{cap: steps_cap}
+	defer {
+		unsafe { step_has_sig.free() }
+	}
+	mut inputs_b := []BindingSpec{cap: graph.input_ids.len}
+	defer {
+		if !ok {
+			unsafe { inputs_b.free() }
+		}
+	}
+	mut outputs_b := []BindingSpec{cap: graph.output_ids.len}
+	defer {
+		if !ok {
+			unsafe { outputs_b.free() }
+		}
+	}
+	mut node_steps := []int{len: n, cap: n, init: -1}
+	defer {
+		if !ok {
+			unsafe { node_steps.free() }
+		}
+	}
+
+	mut next_node_id := n
+	mut transfer_count := 0
+	mut est_total_ns := u64(0)
+
+	for nid in order {
+		if eliminated[nid] {
+			continue
+		}
+		u := wnodes[nid]
+		if u.op == .input {
+			placed_dev[nid] = u.device
+			continue
+		}
+		if u.op == .transfer {
+			placed_dev[nid] = u.device
+			node_steps[nid] = steps.len
+			steps << PlanStep{
+				step_index:  steps.len
+				node_id:     nid
+				op:          .transfer
+				device:      u.device
+				shape:       u.shape
+				dtype:       u.dtype
+				order:       u.order
+				input_count: 1
+				in0:         u.in0
+				in1:         -1
+				in2:         -1
+				scalar_f64:  0.0
+				is_fused:    false
+			}
+			step_sigs << KernelSignature{}
+			step_has_sig << false
+			transfer_count++
+			continue
+		}
+
+		workload := build_workload_for_node(wnodes, placed_dev, u)!
+		dec := compute.select_device(profiles, workload, cfg.selection) or {
+			return translate_compute_err(err)
+		}
+		chosen_dev := dec.chosen_device
+		chosen_prof := profiles[dec.chosen_index]
+		placed_dev[nid] = chosen_dev
+
+		mut final_in0 := u.in0
+		mut final_in1 := u.in1
+		mut final_in2 := u.in2
+		op_ids := [u.in0, u.in1, u.in2]!
+		for oi := 0; oi < u.input_count; oi++ {
+			src_id := op_ids[oi]
+			if !placed_dev[src_id].equals(chosen_dev) {
+				if cfg.transfer_policy == .forbid_implicit {
+					return errors.new_literal(err_device_mismatch, .invalid_input, 'cross-device edge forbidden under TransferPolicy.forbid_implicit')
+				}
+				mut found_xid := -1
+				for xe in xfer_cache {
+					if xe.src_id == src_id && xe.dev.equals(chosen_dev) {
+						found_xid = xe.xfer_id
+						break
+					}
+				}
+				if found_xid < 0 {
+					found_xid = next_node_id
+					next_node_id++
+					src_node := wnodes[src_id]
+					steps << PlanStep{
+						step_index:  steps.len
+						node_id:     found_xid
+						op:          .transfer
+						device:      chosen_dev
+						shape:       src_node.shape
+						dtype:       src_node.dtype
+						order:       src_node.order
+						input_count: 1
+						in0:         src_id
+						in1:         -1
+						in2:         -1
+						scalar_f64:  0.0
+						is_fused:    false
+					}
+					step_sigs << KernelSignature{}
+					step_has_sig << false
+					transfer_count++
+					xfer_cache << TransferEntry{
+						src_id:  src_id
+						dev:     chosen_dev
+						xfer_id: found_xid
+					}
+				}
+				if oi == 0 {
+					final_in0 = found_xid
+				} else if oi == 1 {
+					final_in1 = found_xid
+				} else {
+					final_in2 = found_xid
+				}
+			}
+		}
+
+		desc := chosen_prof.descriptor()
+		backend := if chosen_dev.is_cpu() {
+			kernels.backend_for(cpu.features(), desc.simd_compiled())
+		} else {
+			kernels.KernelBackend.scalar
+		}
+		sig := KernelSignature{
+			op:            u.op
+			dtype:         u.dtype
+			order:         u.order
+			fp_mode:       cfg.fp_mode
+			nan_policy:    cfg.nan_policy
+			fusion:        cfg.fusion_policy
+			device_kind:   chosen_dev.kind
+			device_id:     chosen_dev.id
+			backend:       backend
+			isa_mask:      desc.isa_mask()
+			rank:          u.shape.rank()
+			is_broadcast:  is_step_broadcast(wnodes, u)
+			simd_compiled: desc.simd_compiled()
+		}
+		sig.validate()!
+		est_total_ns = checked_add_u64(est_total_ns, dec.estimate.total_time_ns)!
+		is_fused := (u.op == .fused_scale_add || u.op == .fused_matmul_add)
+		node_steps[nid] = steps.len
+		steps << PlanStep{
+			step_index:   steps.len
+			node_id:      nid
+			op:           u.op
+			device:       chosen_dev
+			shape:        u.shape
+			dtype:        u.dtype
+			order:        u.order
+			input_count:  u.input_count
+			in0:          final_in0
+			in1:          final_in1
+			in2:          final_in2
+			scalar_f64:   u.scalar_f64
+			estimated_ns: dec.estimate.total_time_ns
+			kernel_hash:  0
+			is_fused:     is_fused
+		}
+		step_sigs << sig
+		step_has_sig << true
+	}
+
+	// Build MemoryPlan over final post-fusion, post-transfer steps BEFORE touching cache.
+	mut assignments := []BufferAssignment{len: steps.len, cap: steps.len}
+	defer {
+		if !ok {
+			unsafe { assignments.free() }
+		}
+	}
+	for si := 0; si < steps.len; si++ {
+		st := steps[si]
+		psize := checked_payload_size(st.shape, st.dtype)!
+		mut aligned_sz := u64(0)
+		mut is_ws := false
+		if psize > 0 {
+			aligned_sz = memory.align_up(psize, cfg.memory_config.alignment) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_overflow, .invalid_input, 'aligned step size overflow')
+			}
+			is_ws = true
+		}
+		mut last := si
+		is_out := st.node_id < wnodes.len && wnodes[st.node_id].is_output
+		if is_out {
+			last = steps.len
+		} else {
+			for sj := si + 1; sj < steps.len; sj++ {
+				cand := steps[sj]
+				used := (cand.input_count >= 1 && cand.in0 == st.node_id)
+					|| (cand.input_count >= 2 && cand.in1 == st.node_id)
+					|| (cand.input_count >= 3 && cand.in2 == st.node_id)
+				if used && sj > last {
+					last = sj
+				}
+			}
+		}
+		assignments[si] = BufferAssignment{
+			node_id:      st.node_id
+			offset:       0
+			size_bytes:   psize
+			aligned_size: aligned_sz
+			first_step:   si
+			last_step:    last
+			is_workspace: is_ws
+		}
+	}
+
+	peak, unopt := assign_workspace_offsets(mut assignments, cfg.memory_config)!
+
+	// Preflight cache capacity under .reject_full before mutating cache.
+	if cache.eviction == .reject_full {
+		mut distinct_missing := 0
+		for si := 0; si < steps.len; si++ {
+			if !step_has_sig[si] {
+				continue
+			}
+			sig := step_sigs[si]
+			mut seen := false
+			for pj := 0; pj < si; pj++ {
+				if step_has_sig[pj] && step_sigs[pj].equals(sig) {
+					seen = true
+					break
+				}
+			}
+			if !seen && !cache.contains(sig) {
+				distinct_missing++
+			}
+		}
+		if distinct_missing > cache.cap() - cache.len() {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'kernel cache capacity exceeded under reject_full policy')
+		}
+	}
+
+	start_stats := cache.stats()
+	for si := 0; si < steps.len; si++ {
+		st := steps[si]
+		mut khash := u64(0)
+		if step_has_sig[si] {
+			kentry := cache.get_or_insert(step_sigs[si])!
+			khash = kentry.content_hash
+		}
+		steps[si] = PlanStep{
+			step_index:      st.step_index
+			node_id:         st.node_id
+			op:              st.op
+			device:          st.device
+			shape:           st.shape
+			dtype:           st.dtype
+			order:           st.order
+			input_count:     st.input_count
+			in0:             st.in0
+			in1:             st.in1
+			in2:             st.in2
+			scalar_f64:      st.scalar_f64
+			workspace_off:   assignments[si].offset
+			workspace_bytes: assignments[si].aligned_size
+			estimated_ns:    st.estimated_ns
+			kernel_hash:     khash
+			is_fused:        st.is_fused
+		}
+	}
+
+	mut cpu_exec := true
+	for iid in graph.input_ids {
+		nd := wnodes[iid]
+		if !nd.device.is_cpu() {
+			cpu_exec = false
+		}
+		inputs_b << BindingSpec{
+			node_id: iid
+			shape:   nd.shape
+			dtype:   nd.dtype
+			order:   nd.order
+			device:  nd.device
+		}
+	}
+	for oid in graph.output_ids {
+		nd := wnodes[oid]
+		odev := placed_dev[oid]
+		if !odev.is_cpu() {
+			cpu_exec = false
+		}
+		outputs_b << BindingSpec{
+			node_id: oid
+			shape:   nd.shape
+			dtype:   nd.dtype
+			order:   nd.order
+			device:  odev
+		}
+	}
+	for st in steps {
+		if !st.device.is_cpu() {
+			cpu_exec = false
+			break
+		}
+	}
+
+	end_stats := cache.stats()
+	mem_plan := MemoryPlan{
+		align_bytes:       cfg.memory_config.alignment
+		peak:              peak
+		unoptimized_total: unopt
+		initialized:       true
+		assignments:       assignments
+	}
+	ok = true
+	return ExecutionPlan{
+		fp_mode:              cfg.fp_mode
+		nan_policy:           cfg.nan_policy
+		fusion_policy:        cfg.fusion_policy
+		fused_count:          fused_count
+		eliminated_count:     eliminated_count
+		transfer_count:       transfer_count
+		est_total_ns:         est_total_ns
+		cpu_executable:       cpu_exec
+		compile_cache_hits:   end_stats.hits - start_stats.hits
+		compile_cache_misses: end_stats.misses - start_stats.misses
+		initialized:          true
+		steps:                steps
+		mem_plan:             mem_plan
+		inputs:               inputs_b
+		outputs:              outputs_b
+		node_steps:           node_steps
+	}
 }
 
 // compile_for_device compiles graph targeting a single DeviceCostProfile.
 pub fn compile_for_device(graph &ComputeGraph, profile compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan {
-	return plan_unimplemented_err()
+	mut profs := []compute.DeviceCostProfile{cap: 1}
+	defer {
+		unsafe { profs.free() }
+	}
+	profs << profile
+	return compile(graph, profs, cfg, mut cache)
 }
 
 // is_valid reports whether p is an initialized ExecutionPlan.
@@ -108,7 +851,13 @@ pub fn (p &ExecutionPlan) step_count() int {
 
 // step_at returns PlanStep at index, failing with err_invalid_node when out of range.
 pub fn (p &ExecutionPlan) step_at(index int) !PlanStep {
-	return plan_unimplemented_err()
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized execution plan')
+	}
+	if index < 0 || index >= p.steps.len {
+		return errors.new_literal(err_invalid_node, .invalid_input, 'step index out of range')
+	}
+	return p.steps[index]
 }
 
 // fused_op_count returns the number of fused operators emitted during compilation.
@@ -161,14 +910,381 @@ pub fn (p &ExecutionPlan) is_cpu_executable() bool {
 	return p.initialized && p.cpu_executable
 }
 
+@[noinline]
+fn mul_f64_unfused(a f64, b f64) f64 {
+	return a * b
+}
+
+fn check_f64_nan_policy(val f64, nan_policy kernels.NanPolicy) ! {
+	if nan_policy == .reject && !math.is_finite(val) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite f64 value rejected')
+	}
+}
+
+fn check_view_finite_f64(v tensor.TensorView[f64]) ! {
+	n := v.numel()
+	rk := v.rank()
+	mut coords := []int{len: rk, cap: if rk > 0 { rk } else { 1 }, init: 0}
+	defer {
+		unsafe { coords.free() }
+	}
+	for idx := u64(0); idx < n; idx++ {
+		linear_to_coords(idx, v.shape(), mut coords)
+		val := v.at(coords) or { return translate_exec_err(err) }
+		if !math.is_finite(val) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite f64 value rejected')
+		}
+	}
+}
+
+fn check_step_workspace_bounds(ws_base voidptr, ws_size_bytes u64, st PlanStep) !int {
+	elem_count := st.shape.numel()
+	if elem_count > u64(max_int) {
+		return errors.new_literal(err_execution_failed, .unavailable, 'step element count exceeds max_int')
+	}
+	byte_span := memory.checked_mul_u64(elem_count, u64(sizeof(f64))) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_execution_failed, .unavailable, 'step byte span overflow')
+	}
+	end_off := memory.checked_add_u64(st.workspace_off, byte_span) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_execution_failed, .unavailable, 'step workspace offset overflow')
+	}
+	if byte_span > 0 && (ws_base == unsafe { nil } || end_off > ws_size_bytes) {
+		return errors.new_literal(err_execution_failed, .unavailable, 'step workspace bounds exceeded')
+	}
+	return int(elem_count)
+}
+
+fn step_view_f64(ws_base voidptr, ws_size_bytes u64, st PlanStep) !tensor.TensorView[f64] {
+	n := check_step_workspace_bounds(ws_base, ws_size_bytes, st)!
+	ptr := if n > 0 { unsafe { voidptr(&u8(ws_base) + st.workspace_off) } } else { unsafe { nil } }
+	mv := unsafe {
+		memory.unsafe_view_from_ptr[f64](ptr, n, u64(sizeof(f64)))
+	} or { return translate_exec_err(err) }
+	return tensor.reshape_view_memory[f64](mv, st.shape, st.order) or {
+		return translate_exec_err(err)
+	}
+}
+
+fn resolve_step_view_f64(p &ExecutionPlan, inputs []tensor.TensorView[f64], ws_base voidptr, ws_size_bytes u64, nid int) !tensor.TensorView[f64] {
+	if nid >= 0 && nid < p.node_steps.len {
+		si := p.node_steps[nid]
+		if si >= 0 && si < p.steps.len {
+			return step_view_f64(ws_base, ws_size_bytes, p.steps[si])
+		}
+	}
+	for i, inp in p.inputs {
+		if inp.node_id == nid {
+			return inputs[i]
+		}
+	}
+	for st in p.steps {
+		if st.node_id == nid {
+			return step_view_f64(ws_base, ws_size_bytes, st)
+		}
+	}
+	return errors.new_literal(err_invalid_node, .invalid_input, 'unresolved operand node id')
+}
+
+fn step_mut_view_f64(ws_base voidptr, ws_size_bytes u64, st PlanStep) !tensor.TensorMutView[f64] {
+	n := check_step_workspace_bounds(ws_base, ws_size_bytes, st)!
+	ptr := if n > 0 { unsafe { voidptr(&u8(ws_base) + st.workspace_off) } } else { unsafe { nil } }
+	mv := unsafe {
+		memory.unsafe_mut_view_from_ptr[f64](ptr, n, u64(sizeof(f64)))
+	} or { return translate_exec_err(err) }
+	layout := tensor.contiguous_layout(st.shape, st.order) or {
+		return translate_exec_err(err)
+	}
+	return tensor.mut_view_from_memory[f64](mv, layout) or { return translate_exec_err(err) }
+}
+
+fn linear_to_coords(idx u64, shape tensor.Shape, mut coords []int) {
+	rk := shape.rank()
+	mut rem := idx
+	for d := rk - 1; d >= 0; d-- {
+		dim_len := u64(shape.dim(d) or {
+			errors.destroy_error(err)
+			1
+		})
+		if dim_len > 0 {
+			coords[d] = int(rem % dim_len)
+			rem /= dim_len
+		} else {
+			coords[d] = 0
+		}
+	}
+}
+
+fn exec_relu_f64(mut dst tensor.TensorMutView[f64], src tensor.TensorView[f64], nan_policy kernels.NanPolicy) ! {
+	n := src.numel()
+	rk := src.rank()
+	mut coords := []int{len: rk, cap: if rk > 0 { rk } else { 1 }, init: 0}
+	defer {
+		unsafe { coords.free() }
+	}
+	for idx := u64(0); idx < n; idx++ {
+		linear_to_coords(idx, src.shape(), mut coords)
+		v := src.at(coords) or { return translate_exec_err(err) }
+		check_f64_nan_policy(v, nan_policy)!
+		out_v := if math.is_nan(v) {
+			v
+		} else if v > 0.0 {
+			v
+		} else {
+			0.0
+		}
+		dst.set(coords, out_v) or { return translate_exec_err(err) }
+	}
+}
+
+fn exec_fused_scale_add_f64(mut dst tensor.TensorMutView[f64], x tensor.TensorView[f64], y tensor.TensorView[f64], alpha f64, fusion_policy FusionPolicy, nan_policy kernels.NanPolicy) ! {
+	check_f64_nan_policy(alpha, nan_policy)!
+	n := dst.numel()
+	rk := dst.rank()
+	mut coords := []int{len: rk, cap: if rk > 0 { rk } else { 1 }, init: 0}
+	defer {
+		unsafe { coords.free() }
+	}
+	for idx := u64(0); idx < n; idx++ {
+		linear_to_coords(idx, dst.shape(), mut coords)
+		vx := x.at(coords) or { return translate_exec_err(err) }
+		vy := y.at(coords) or { return translate_exec_err(err) }
+		check_f64_nan_policy(vx, nan_policy)!
+		check_f64_nan_policy(vy, nan_policy)!
+		res := if fusion_policy == .allow_fma_contraction {
+			math.fma(alpha, vx, vy)
+		} else {
+			mul_f64_unfused(alpha, vx) + vy
+		}
+		check_f64_nan_policy(res, nan_policy)!
+		dst.set(coords, res) or { return translate_exec_err(err) }
+	}
+}
+
+fn exec_fused_matmul_add_f64(mut dst tensor.TensorMutView[f64], a tensor.TensorView[f64], b tensor.TensorView[f64], bias tensor.TensorView[f64], fp_mode kernels.FpMode, nan_policy kernels.NanPolicy) ! {
+	tensor.matmul_into_f64(mut dst, a, b, fp_mode, nan_policy) or {
+		return translate_exec_err(err)
+	}
+	m := dst.shape().dim(0) or { return translate_exec_err(err) }
+	n := dst.shape().dim(1) or { return translate_exec_err(err) }
+	b_rk := bias.rank()
+	b_rows := if b_rk == 2 {
+		bias.shape().dim(0) or { return translate_exec_err(err) }
+	} else {
+		i64(1)
+	}
+	for i := i64(0); i < m; i++ {
+		for j := i64(0); j < n; j++ {
+			cur := dst.at_2d(i, j) or { return translate_exec_err(err) }
+			bv := if b_rk == 1 {
+				bias.at_1d(j) or { return translate_exec_err(err) }
+			} else if b_rows == 1 {
+				bias.at_2d(0, j) or { return translate_exec_err(err) }
+			} else {
+				bias.at_2d(i, j) or { return translate_exec_err(err) }
+			}
+			check_f64_nan_policy(bv, nan_policy)!
+			sum := cur + bv
+			check_f64_nan_policy(sum, nan_policy)!
+			dst.set_2d(i, j, sum) or { return translate_exec_err(err) }
+		}
+	}
+}
+
+fn execute_f64_core(p &ExecutionPlan, ctx &bctx.Context, inputs []tensor.TensorView[f64], mut outputs []tensor.TensorMutView[f64], use_budget bool, mut budget resources.Budget) !ExecutionReport {
+	if !p.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized execution plan')
+	}
+	ctx.check() or { return translate_ctx_err(err) }
+	if !p.cpu_executable {
+		return errors.new_literal(err_unsupported_device, .unsupported, 'execution plan targets non-CPU device')
+	}
+	if inputs.len != p.inputs.len || outputs.len != p.outputs.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'input or output slice count mismatch')
+	}
+	for spec in p.inputs {
+		if spec.dtype != .f64 {
+			return errors.new_literal(err_dtype_mismatch, .invalid_input, 'execute_f64 requires f64 bindings and steps')
+		}
+	}
+	for spec in p.outputs {
+		if spec.dtype != .f64 {
+			return errors.new_literal(err_dtype_mismatch, .invalid_input, 'execute_f64 requires f64 bindings and steps')
+		}
+	}
+	for st in p.steps {
+		if st.dtype != .f64 {
+			return errors.new_literal(err_dtype_mismatch, .invalid_input, 'execute_f64 requires f64 bindings and steps')
+		}
+	}
+	for i, spec in p.inputs {
+		if !inputs[i].is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid input tensor view')
+		}
+		if !inputs[i].device().is_cpu() {
+			return errors.new_literal(err_device_mismatch, .invalid_input, 'input tensor view is not on CPU')
+		}
+		if !inputs[i].shape().equals(spec.shape) {
+			return errors.new_literal(err_shape_mismatch, .invalid_input, 'input tensor shape mismatch')
+		}
+	}
+	for i, spec in p.outputs {
+		if !outputs[i].is_valid() {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'invalid output tensor view')
+		}
+		if !outputs[i].device().is_cpu() {
+			return errors.new_literal(err_device_mismatch, .invalid_input, 'output tensor view is not on CPU')
+		}
+		if !outputs[i].shape().equals(spec.shape) {
+			return errors.new_literal(err_shape_mismatch, .invalid_input, 'output tensor shape mismatch')
+		}
+	}
+
+	// Preflight overlap checks before allocating or mutating anything.
+	for i := 0; i < outputs.len; i++ {
+		ov_i := outputs[i].as_view() or { return translate_exec_err(err) }
+		for j := i + 1; j < outputs.len; j++ {
+			ov_j := outputs[j].as_view() or { return translate_exec_err(err) }
+			if tensor.views_overlap[f64](ov_i, ov_j) {
+				return errors.new_literal(err_overlap_denied, .conflict, 'overlapping output views denied')
+			}
+		}
+		for j := 0; j < inputs.len; j++ {
+			if tensor.views_overlap[f64](ov_i, inputs[j]) {
+				return errors.new_literal(err_overlap_denied, .conflict, 'output view overlaps input view')
+			}
+		}
+	}
+
+	peak := p.peak_workspace_bytes()
+	align := p.mem_plan.alignment()
+	has_ws := peak > 0
+	mut ws := memory.AlignedBuffer[u8]{}
+	if has_ws {
+		need := memory.checked_add_u64(peak, align - 1) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'workspace allocation size overflow')
+		}
+		if need > u64(max_int) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'workspace allocation exceeds max_int')
+		}
+		ws = if use_budget {
+			memory.aligned_with_budget[u8](int(peak), align, mut budget) or {
+				return translate_budget_err(err)
+			}
+		} else {
+			memory.aligned[u8](int(peak), align) or { return translate_budget_err(err) }
+		}
+	}
+	defer {
+		if has_ws {
+			ws.destroy()
+		}
+	}
+	mut ws_base := voidptr(unsafe { nil })
+	if has_ws {
+		mut ws_mv := ws.as_mut_view() or { return translate_exec_err(err) }
+		ws_base = unsafe { ws_mv.raw_mut_ptr() }
+	}
+
+	for st in p.steps {
+		ctx.check() or { return translate_ctx_err(err) }
+		mut dst := step_mut_view_f64(ws_base, peak, st)!
+		v0 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in0)!
+		match st.op {
+			.add {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				tensor.add_into_f64(mut dst, v0, v1, .forbid_overlap, p.nan_policy) or {
+					return translate_exec_err(err)
+				}
+			}
+			.scale {
+				tensor.scale_into_f64(mut dst, v0, st.scalar_f64, .forbid_overlap, p.nan_policy) or {
+					return translate_exec_err(err)
+				}
+			}
+			.axpy {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				v1.copy_into(mut dst, .forbid_overlap) or { return translate_exec_err(err) }
+				tensor.axpy_into_f64(mut dst, st.scalar_f64, v0, p.fp_mode, .forbid_overlap,
+					p.nan_policy) or { return translate_exec_err(err) }
+			}
+			.matmul {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				tensor.matmul_into_f64(mut dst, v0, v1, p.fp_mode, p.nan_policy) or {
+					return translate_exec_err(err)
+				}
+			}
+			.relu {
+				exec_relu_f64(mut dst, v0, p.nan_policy)!
+			}
+			.sum {
+				sval := tensor.sum_f64(v0, p.fp_mode, p.nan_policy) or {
+					return translate_exec_err(err)
+				}
+				dst.fill(sval) or { return translate_exec_err(err) }
+			}
+			.dot {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				dval := tensor.dot_f64(v0, v1, p.fp_mode, p.nan_policy) or {
+					return translate_exec_err(err)
+				}
+				dst.fill(dval) or { return translate_exec_err(err) }
+			}
+			.transfer {
+				if p.nan_policy == .reject {
+					check_view_finite_f64(v0)!
+				}
+				v0.copy_into(mut dst, .forbid_overlap) or { return translate_exec_err(err) }
+			}
+			.fused_scale_add {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				exec_fused_scale_add_f64(mut dst, v0, v1, st.scalar_f64, p.fusion_policy,
+					p.nan_policy)!
+			}
+			.fused_matmul_add {
+				v1 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in1)!
+				v2 := resolve_step_view_f64(p, inputs, ws_base, peak, st.in2)!
+				exec_fused_matmul_add_f64(mut dst, v0, v1, v2, p.fp_mode, p.nan_policy)!
+			}
+			else {
+				return errors.new_literal(err_invalid_node, .invalid_input, 'unsupported execution step op')
+			}
+		}
+	}
+
+	ctx.check() or { return translate_ctx_err(err) }
+	if p.nan_policy == .reject {
+		for ob in p.outputs {
+			if ob.node_id >= 0 && ob.node_id < p.node_steps.len && p.node_steps[ob.node_id] < 0 {
+				src_v := resolve_step_view_f64(p, inputs, ws_base, peak, ob.node_id)!
+				check_view_finite_f64(src_v)!
+			}
+		}
+	}
+	for i, ob in p.outputs {
+		src_v := resolve_step_view_f64(p, inputs, ws_base, peak, ob.node_id)!
+		src_v.copy_into(mut outputs[i], .forbid_overlap) or { return translate_exec_err(err) }
+	}
+	return ExecutionReport{
+		steps_executed:       p.steps.len
+		fused_steps_executed: p.fused_count
+		transfer_steps:       p.transfer_count
+		workspace_peak_bytes: peak
+		estimated_total_ns:   p.est_total_ns
+	}
+}
+
 // execute_f64 runs p on CPU with whole-graph error atomicity on outputs and cooperative ctx cancellation.
 pub fn (p &ExecutionPlan) execute_f64(ctx &bctx.Context, inputs []tensor.TensorView[f64], mut outputs []tensor.TensorMutView[f64]) !ExecutionReport {
-	return plan_unimplemented_err()
+	mut dummy := resources.Budget{}
+	return execute_f64_core(p, ctx, inputs, mut outputs, false, mut dummy)
 }
 
 // execute_f64_with_budget runs p charging scratch workspace allocation against budget with whole-graph error atomicity.
 pub fn (p &ExecutionPlan) execute_f64_with_budget(ctx &bctx.Context, inputs []tensor.TensorView[f64], mut outputs []tensor.TensorMutView[f64], mut budget resources.Budget) !ExecutionReport {
-	return plan_unimplemented_err()
+	return execute_f64_core(p, ctx, inputs, mut outputs, true, mut budget)
 }
 
 // destroy releases compiled steps, bindings, and MemoryPlan idempotently under -gc none.

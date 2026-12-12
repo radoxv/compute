@@ -36,7 +36,7 @@
 4. **Absence vs failure distinction:**
    - `KernelCache.get(sig)` and `DeviceRegistry.find(dev)` return `?T` because
      cache miss and lookup absence are ordinary outcomes.
-   - Invalid signatures (`put`, `get_or_compile`), cycles, missing
+   - Invalid signatures (`put`, `get_or_insert`), cycles, missing
      capabilities, pinned-buffer mutations, and canceled waits return `!T` with
      stable numeric error codes.
 5. **Error atomicity:**

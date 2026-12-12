@@ -113,9 +113,11 @@ Single owner; idempotent `destroy()` under `-gc none`.
 - **Deterministic placement & transfer algorithm:**
   1. Each `.input` node carries its explicit `device`.
   2. Each surviving op node is placed in topological order by calling
-     `compute.select_device(profiles, node_workload, cfg.selection)` (using
-     input-0 locality for `input_device`, primary output/CPU for `output_device`,
-     and exact op FLOPs/memory/transfer bytes).
+     `compute.select_device(profiles, node_workload, cfg.selection)` using a
+     deterministic per-node FLOPs/memory/transfer Roofline workload heuristic
+     (with input-0 device locality for `input_device`, `tensor.cpu_device()`
+     for `output_device`, total input payload for `transfer_in_bytes`, and
+     output payload for `transfer_out_bytes`).
   3. User-added `.transfer` nodes (`add_transfer`) are always preserved.
   4. For every non-transfer op operand whose producer device differs from the
      consumer op's placed device:
@@ -128,6 +130,9 @@ Single owner; idempotent `destroy()` under `-gc none`.
      and `matmul+add` with `[M,N]`, `[N]`, or `[1,N]` bias) are fused when
      `fusion_policy != .none`, the producer is not a graph output, `use_count == 1`,
      and operands share dtype `.f64`.
+  6. Memory planning runs before `KernelCache` commits; `compile` validates all
+     step signatures and `.reject_full` capacity before inserting into `cache`
+     so a failed `compile` leaves `cache` unchanged.
 - Compilation:
   - `compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan`
   - `compile_for_device(graph &ComputeGraph, profile compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan`
@@ -137,8 +142,10 @@ Single owner; idempotent `destroy()` under `-gc none`.
     `peak_workspace_bytes()`, `unoptimized_workspace_bytes()`,
     `estimated_total_ns()`, `input_count()`, `output_count()`,
     `memory_plan_non_overlapping()`, `is_cpu_executable()`.
-  - Host CPU execution (whole-graph error atomic on `outputs`; preflights
-    input/output overlap; fails closed with `err_unsupported_device` if
-    `!is_cpu_executable()`):
+  - Host CPU execution (whole-graph error atomic on `outputs`; rejects non-`.f64`
+    bindings/steps with `err_dtype_mismatch`, skips workspace allocation when
+    `peak == 0`, checks pass-through values under `.reject` before committing,
+    preflights input/output overlap, and fails closed with
+    `err_unsupported_device` if `!is_cpu_executable()`):
     - `(p &ExecutionPlan) execute_f64(ctx &bctx.Context, inputs []tensor.TensorView[f64], mut outputs []tensor.TensorMutView[f64]) !ExecutionReport`
     - `(p &ExecutionPlan) execute_f64_with_budget(ctx &bctx.Context, inputs []tensor.TensorView[f64], mut outputs []tensor.TensorMutView[f64], mut budget resources.Budget) !ExecutionReport`

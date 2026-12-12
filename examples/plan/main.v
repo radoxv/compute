@@ -51,6 +51,17 @@ fn run() ! {
 	defer {
 		ep.destroy()
 	}
+	assert ep.fused_op_count() == 1
+	assert ep.eliminated_intermediate_count() == 1
+	assert ep.memory_plan_non_overlapping()
+
+	// Recompile identical graph to demonstrate KernelCache hit reuse.
+	hits_before := cache.stats().hits
+	mut ep2 := plan.compile_for_device(&g, cpu_profile, ccfg, mut cache)!
+	defer {
+		ep2.destroy()
+	}
+	assert cache.stats().hits > hits_before
 
 	mut ta := tensor.full[f64](shape, 3.0, .row_major)!
 	defer {
@@ -74,9 +85,19 @@ fn run() ! {
 	defer {
 		unsafe { outputs.free() }
 	}
-	rep := ep.execute_f64(&ctx, inputs, mut outputs)!
-	assert rep.steps_executed == 1 && tout.at_1d(0)! == 7.0
-	println('compute plan example ok')
+	rep1 := ep.execute_f64(&ctx, inputs, mut outputs)!
+	assert rep1.steps_executed == 1 && tout.at_1d(0)! == 7.0
+
+	// Reuse compiled plan across multiple runs with updated input data.
+	mut ta_mv := ta.as_mut_view()!
+	ta_mv.fill(5.0)!
+	mut tb_mv := tb.as_mut_view()!
+	tb_mv.fill(2.0)!
+	rep2 := ep.execute_f64(&ctx, inputs, mut outputs)!
+	assert rep2.steps_executed == 1 && tout.at_1d(0)! == 12.0
+	msg := 'compute plan example ok (fused=${ep.fused_op_count()}, cache_hits=${cache.stats().hits})'
+	println(msg)
+	unsafe { msg.free() }
 }
 
 fn main() {

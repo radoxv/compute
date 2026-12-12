@@ -6,8 +6,11 @@
 // cost estimation / select_device. Pure tensor/kernels calls never require a scheduler.
 module compute
 
+import base.context as bctx
 import base.errors
+import base.resources
 import memory
+import tensor
 
 // version is the current library release version matching v.mod.
 pub const version = '0.1.0'
@@ -114,6 +117,141 @@ pub enum FenceState {
 	failed
 }
 
-fn unimplemented_err() IError {
-	return errors.new_literal(err_provider_failed, .internal, 'not implemented')
+fn translate_bctx_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		bctx.err_uninitialized {
+			errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized context')
+		}
+		bctx.err_canceled {
+			errors.new_literal(err_canceled, .canceled, 'context canceled')
+		}
+		bctx.err_deadline_exceeded {
+			errors.new_literal(err_timeout, .timeout, 'context deadline exceeded')
+		}
+		bctx.err_limit_exceeded {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'context limit exceeded')
+		}
+		else {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'context error')
+		}
+	}
+}
+
+fn translate_resources_error(err IError, map_closed_to_limit bool) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		resources.err_invalid_limit, resources.err_invalid_amount {
+			errors.new_literal(err_invalid_size, .invalid_input, 'invalid resource limit or amount')
+		}
+		resources.err_limit_exceeded {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resource budget limit exceeded')
+		}
+		resources.err_closed {
+			if map_closed_to_limit {
+				errors.new_literal(err_limit_exceeded, .limit_exceeded, 'resource budget closed')
+			} else {
+				errors.new_literal(err_uninitialized, .invalid_input, 'resource budget closed')
+			}
+		}
+		resources.err_overflow {
+			errors.new_literal(err_overflow, .invalid_input, 'resource arithmetic overflow')
+		}
+		resources.err_uninitialized {
+			errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized resource budget')
+		}
+		else {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'resource error')
+		}
+	}
+}
+
+fn translate_memory_error(err IError, map_closed_to_limit bool) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		memory.err_invalid_size, memory.err_invalid_alignment, memory.err_length_mismatch {
+			errors.new_literal(err_invalid_size, .invalid_input, 'invalid buffer size or alignment')
+		}
+		memory.err_out_of_bounds {
+			errors.new_literal(err_out_of_bounds, .invalid_input, 'buffer offset out of bounds')
+		}
+		memory.err_overlap_denied {
+			errors.new_literal(err_overlap_denied, .conflict, 'buffer overlap denied')
+		}
+		memory.err_overflow {
+			errors.new_literal(err_overflow, .invalid_input, 'buffer size overflow')
+		}
+		memory.err_uninitialized {
+			errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized memory buffer')
+		}
+		memory.err_allocation_failed {
+			errors.new_literal(err_allocation_failed, .unavailable, 'memory allocation failed')
+		}
+		memory.err_limit_exceeded, resources.err_limit_exceeded {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'memory budget limit exceeded')
+		}
+		memory.err_closed, resources.err_closed {
+			if map_closed_to_limit {
+				errors.new_literal(err_limit_exceeded, .limit_exceeded, 'memory budget closed')
+			} else {
+				errors.new_literal(err_uninitialized, .invalid_input, 'memory budget closed')
+			}
+		}
+		memory.err_invalid_policy {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'invalid memory policy')
+		}
+		else {
+			errors.new_literal(err_allocation_failed, .unavailable, 'memory error')
+		}
+	}
+}
+
+fn translate_tensor_error(err IError) IError {
+	code := errors.code_of(err)
+	errors.destroy_error(err)
+	return match code {
+		tensor.err_invalid_policy {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'invalid tensor policy')
+		}
+		tensor.err_invalid_shape, tensor.err_shape_mismatch, tensor.err_incompatible_broadcast,
+		tensor.err_invalid_axis, tensor.err_non_contiguous {
+			errors.new_literal(err_shape_mismatch, .invalid_input, 'tensor shape mismatch')
+		}
+		tensor.err_overflow {
+			errors.new_literal(err_overflow, .invalid_input, 'tensor size overflow')
+		}
+		tensor.err_out_of_bounds {
+			errors.new_literal(err_out_of_bounds, .invalid_input, 'tensor index out of bounds')
+		}
+		tensor.err_uninitialized, tensor.err_already_consumed {
+			errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized tensor')
+		}
+		tensor.err_overlap_denied {
+			errors.new_literal(err_overlap_denied, .conflict, 'tensor overlap denied')
+		}
+		tensor.err_dtype_mismatch {
+			errors.new_literal(err_dtype_mismatch, .invalid_input, 'tensor dtype mismatch')
+		}
+		tensor.err_unsupported_device {
+			errors.new_literal(err_unsupported_device, .unsupported, 'unsupported tensor device')
+		}
+		tensor.err_nan_or_inf {
+			errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite tensor value')
+		}
+		tensor.err_allocation_failed {
+			errors.new_literal(err_allocation_failed, .unavailable, 'tensor allocation failed')
+		}
+		tensor.err_limit_exceeded {
+			errors.new_literal(err_limit_exceeded, .limit_exceeded, 'tensor budget limit exceeded')
+		}
+		tensor.err_invalid_alignment {
+			errors.new_literal(err_invalid_size, .invalid_input, 'invalid tensor alignment')
+		}
+		else {
+			errors.new_literal(err_invalid_policy, .invalid_input, 'tensor error')
+		}
+	}
 }

@@ -118,13 +118,17 @@ translated into this range and the caught `IError` is freed via
 ## `DeviceContext`, `DeviceBuffer`, Explicit Transfers, and `Fence` (`buffer.v`, `fence.v`)
 
 - `DeviceConfig { max_buffer_bytes u64, default_alignment u64, max_live_buffers int, max_pins_per_fence int, wait_policy WaitPolicy, poll_interval_ns u64 }` + `validate() !`
-  (`poll_interval_ns == 0` mandatory for `.yield_only`, `poll_interval_ns > 0`
-  mandatory for `.sleep_ns`).
+  (`max_pins_per_fence` bounded to `1..4096`; `poll_interval_ns == 0` mandatory
+  for `.yield_only`, `1..max_i64` mandatory for `.sleep_ns`; `min_alignment()`
+  on `DeviceDescriptor` is advisory descriptor metadata while allocations enforce
+  power-of-two alignments in `[8, max_transfer_alignment]`).
 - `DeviceContext` (single owner per handle; idempotent `destroy()`):
   - `new_host_cpu_device(cfg DeviceConfig) !DeviceContext`
   - `new_host_cpu_device_with_budget(cfg DeviceConfig, mut parent resources.Budget) !DeviceContext`
-    (owns a hierarchical child `Budget`; note that `memory.aligned_with_budget`
-    reserves `payload + align - 1` bytes per aligned allocation)
+    (owns a hierarchical child `Budget` with `unlimited` child limit so `parent`
+    governs cumulative bytes while `cfg.max_buffer_bytes` governs per-buffer size;
+    note that `memory.aligned_with_budget` reserves `payload + align - 1` bytes
+    per aligned allocation)
   - `new_custom_device(desc DeviceDescriptor, vtable BackendVTable, cfg DeviceConfig) !DeviceContext`
   - Queries: `is_valid()`, `device() tensor.Device`, `descriptor() DeviceDescriptor`, `live_buffers() int`, `allocated_bytes() u64`
   - Allocation: `allocate(bytes u64) !DeviceBuffer`, `allocate_aligned(bytes u64, align u64) !DeviceBuffer`, `allocate_tensor(shape tensor.Shape, dtype tensor.DType, order tensor.MemoryOrder) !DeviceBuffer`
@@ -133,11 +137,16 @@ translated into this range and the caught `IError` is freed via
     - `(mut d DeviceContext) run_unary_f64(ctx &bctx.Context, op DirectOp, mut out DeviceBuffer, src &DeviceBuffer, opts DirectOpOptions) !Fence`
     - `(mut d DeviceContext) run_binary_f64(ctx &bctx.Context, op DirectOp, mut out DeviceBuffer, a &DeviceBuffer, b &DeviceBuffer, opts DirectOpOptions) !Fence`
 - `DeviceBuffer`:
-  - Explicit transfers (reject pinned buffers with `err_buffer_in_use`):
+  - Explicit transfers (reject pinned buffers with `err_buffer_in_use`; support
+    both `.row_major` and `.col_major` tensor round-trips; D2H custom transfers
+    stage through a temporary buffer before committing to caller memory; H2D/D2D
+    custom providers must leave destination untouched on non-zero return per
+    `compute_backend_abi.h`):
     `copy_bytes_to_device`, `copy_bytes_to_host`, `copy_tensor_to_device_f64`,
     `copy_tensor_to_host_f64`, `copy_tensor_into_device_f64`,
-    `copy_tensor_into_host_f64`, `copy_between_devices` (direct `d2d` on same
-    provider; explicit bounded host staging across distinct devices/providers,
+    `copy_tensor_into_host_f64`, `copy_between_devices` (checks matching
+    `dtype`, `shape`, and `order` when both buffers are typed; direct `d2d` on
+    same provider or explicit bounded host staging across distinct providers,
     always reporting `TransferDirection.device_to_device` in `TransferReceipt`).
   - Host CPU zero-copy views & DLPack borrow export:
     `device_buffer_view_f64`, `device_buffer_mut_view_f64`,

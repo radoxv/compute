@@ -38,7 +38,7 @@ Enforced by `python3 tools/check_imports.py` (`make check-imports`):
 
 | Module | Allowed runtime imports | Forbidden in production |
 | --- | --- | --- |
-| `compute` | `base.context`, `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.cpu`, `tensor`, `math`, `sync`, `sync.stdatomic`, `time` | `compute.plan`, `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
+| `compute` | `base.context`, `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.cpu`, `tensor`, `math`, `sync`, `time` | `compute.plan`, `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
 | `compute.plan` | `compute`, `base.context`, `base.errors`, `base.resources`, `memory`, `kernels`, `kernels.bits`, `kernels.cpu`, `tensor`, `math`, `sync` | `drift_v`, `log`, `os`, higher/lateral ecosystem repos |
 
 `tools/drift/tests/` is a separate dev-only test plane importing the vendored

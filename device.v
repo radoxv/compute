@@ -1,6 +1,8 @@
 module compute
 
+import base.errors
 import kernels.cpu
+import memory
 import tensor
 
 // DeviceDescriptor describes verified or explicitly registered capabilities of one compute device.
@@ -88,31 +90,101 @@ pub fn (d DeviceDescriptor) supports(mask u64) bool {
 
 // validate verifies that d is initialized, uses only known capability bits, and has valid bounds.
 pub fn (d DeviceDescriptor) validate() ! {
-	return unimplemented_err()
+	if !d.valid || !d.dev.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized device descriptor')
+	}
+	if (d.caps & ~known_capability_mask) != 0 || d.caps == 0 {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid capability mask')
+	}
+	if d.max_buf_bytes == 0 {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'max_buffer_bytes must be positive')
+	}
+	if !memory.is_power_of_two(d.min_align) || d.min_align < 8
+		|| d.min_align > max_transfer_alignment {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'invalid min_alignment')
+	}
 }
 
 // host_cpu_descriptor probes real host CPU ISA, topology, and cache geometry via kernels.cpu.
 // Zero heap allocations; never fabricates non-CPU devices or throughput measurements.
 pub fn host_cpu_descriptor() DeviceDescriptor {
-	return DeviceDescriptor{}
+	feats := cpu.features()
+	topo := cpu.topology()
+	cache := cpu.cache_info()
+	simd := cpu.simd_compiled()
+	mut caps := cap_f64 | cap_f32 | cap_i64 | cap_i32 | cap_i8 | cap_matmul | cap_elementwise | cap_reduction | cap_dlpack_interop | cap_unified_memory
+	if feats.has(.fma) {
+		caps |= cap_fma
+	}
+	mut align := u64(64)
+	if cache.line_size_probed && cache.line_size_bytes >= 8 {
+		ls := u64(cache.line_size_bytes)
+		if memory.is_power_of_two(ls) && ls <= max_transfer_alignment {
+			align = ls
+		}
+	}
+	return DeviceDescriptor{
+		dev:           tensor.cpu_device()
+		caps:          caps
+		isa:           feats.bits()
+		arch_val:      feats.arch()
+		simd:          simd
+		topo:          topo
+		cache_val:     cache
+		max_buf_bytes: u64(max_int)
+		min_align:     align
+		host_ver:      true
+		valid:         true
+	}
 }
 
 // devices discovers real compute devices currently accessible on this host (host CPU only in v0.1.0).
 // Caller owns the returned slice and must free it under -gc none.
 pub fn devices() []DeviceDescriptor {
-	return []DeviceDescriptor{}
+	mut out := []DeviceDescriptor{cap: 1}
+	out << host_cpu_descriptor()
+	return out
 }
 
 // devices_into writes discovered host devices into dst without allocating and returns the count written.
 pub fn devices_into(mut dst []DeviceDescriptor) !int {
-	return unimplemented_err()
+	if dst.len < 1 {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'destination slice too small for host device')
+	}
+	dst[0] = host_cpu_descriptor()
+	return 1
 }
 
 // new_device_descriptor constructs a validated descriptor for an external/FFI or synthetic device.
 // Always marks is_host_verified() == false; unified memory is controlled solely via cap_unified_memory
 // in capabilities. Fails closed on invalid device, unknown capabilities, zero max_buffer_bytes, or bad alignment.
 pub fn new_device_descriptor(dev tensor.Device, capabilities u64, isa_mask u64, max_buffer_bytes u64, min_alignment u64) !DeviceDescriptor {
-	return unimplemented_err()
+	if !dev.is_valid() {
+		return errors.new_literal(err_unsupported_device, .unsupported, 'invalid device')
+	}
+	if (capabilities & ~known_capability_mask) != 0 || capabilities == 0 {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'invalid capability mask')
+	}
+	if max_buffer_bytes == 0 {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'max_buffer_bytes must be positive')
+	}
+	if !memory.is_power_of_two(min_alignment) || min_alignment < 8
+		|| min_alignment > max_transfer_alignment {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'invalid min_alignment')
+	}
+	return DeviceDescriptor{
+		dev:           dev
+		caps:          capabilities
+		isa:           isa_mask
+		arch_val:      .unknown
+		simd:          false
+		topo:          cpu.Topology{}
+		cache_val:     cpu.CacheInfo{}
+		max_buf_bytes: max_buffer_bytes
+		min_align:     min_alignment
+		host_ver:      false
+		valid:         true
+	}
 }
 
 // DeviceRegistry stores up to max_entries validated unique DeviceDescriptors.
@@ -126,7 +198,14 @@ mut:
 
 // new_device_registry constructs a bounded DeviceRegistry (1 <= max_entries <= max_devices).
 pub fn new_device_registry(max_entries int) !DeviceRegistry {
-	return unimplemented_err()
+	if max_entries < 1 || max_entries > max_devices {
+		return errors.new_literal(err_invalid_size, .invalid_input, 'max_entries out of range')
+	}
+	return DeviceRegistry{
+		max_entries: max_entries
+		initialized: true
+		entries:     []DeviceDescriptor{cap: max_entries}
+	}
 }
 
 // is_valid reports whether r is initialized.
@@ -146,17 +225,43 @@ pub fn (r &DeviceRegistry) cap() int {
 
 // register inserts desc if valid, non-duplicate, and capacity permits; state unchanged on error.
 pub fn (mut r DeviceRegistry) register(desc DeviceDescriptor) ! {
-	return unimplemented_err()
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized device registry')
+	}
+	desc.validate()!
+	for e in r.entries {
+		if e.dev.equals(desc.dev) {
+			return errors.new_literal(err_conflict, .conflict, 'duplicate device registration')
+		}
+	}
+	if r.entries.len >= r.max_entries {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'device registry capacity exceeded')
+	}
+	r.entries << desc
 }
 
 // find looks up a registered descriptor by tensor.Device, returning none when absent.
 pub fn (r &DeviceRegistry) find(dev tensor.Device) ?DeviceDescriptor {
+	if !r.initialized || !dev.is_valid() {
+		return none
+	}
+	for e in r.entries {
+		if e.dev.equals(dev) {
+			return e
+		}
+	}
 	return none
 }
 
 // at returns the registered descriptor at index, failing with err_out_of_bounds when invalid.
 pub fn (r &DeviceRegistry) at(index int) !DeviceDescriptor {
-	return unimplemented_err()
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized device registry')
+	}
+	if index < 0 || index >= r.entries.len {
+		return errors.new_literal(err_out_of_bounds, .invalid_input, 'device index out of bounds')
+	}
+	return r.entries[index]
 }
 
 // destroy releases owned registry storage idempotently under -gc none.

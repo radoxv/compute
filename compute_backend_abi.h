@@ -14,6 +14,8 @@
  *   - fence_destroy_fn MUST synchronously quiesce any pending work before returning,
  *     guaranteeing the backend no longer accesses any pinned buffer memory.
  *   - free_fn and fence_destroy_fn are infallible teardown consumers invoked at most once.
+ *   - H2D and D2D transfer_fn implementations MUST leave the destination buffer unmodified
+ *     when returning a non-zero status code to preserve error atomicity.
  */
 #ifndef RADOXV_COMPUTE_BACKEND_ABI_H
 #define RADOXV_COMPUTE_BACKEND_ABI_H
@@ -85,20 +87,32 @@ typedef struct compute_transfer_req_t {
 	uint32_t flags;     /* reserved: must be 0 in ABI 1.0 */
 } compute_transfer_req_t;
 
-/* Forward declaration of DLPack v1.0 DLTensor (48 bytes on 64-bit). */
-struct DLTensor;
+/* DLPack v1.0 DLTensor (48 bytes on 64-bit). Guarded by DLPACK_DLPACK_H_ for drop-in compatibility. */
+#ifndef DLPACK_DLPACK_H_
+typedef struct { int32_t device_type; int32_t device_id; } DLDevice;
+typedef struct { uint8_t code; uint8_t bits; uint16_t lanes; } DLDataType;
+typedef struct {
+	void*      data;
+	DLDevice   device;
+	int32_t    ndim;
+	DLDataType dtype;
+	int64_t*   shape;
+	int64_t*   strides;
+	uint64_t   byte_offset;
+} DLTensor;
+#endif
 
 typedef struct compute_launch_req_t {
-	uint32_t         op_code;     /* COMPUTE_OP_* */
-	uint32_t         dtype_code;  /* COMPUTE_DTYPE_* */
-	uint32_t         fp_mode;     /* COMPUTE_FP_MODE_* */
-	uint32_t         nan_policy;  /* COMPUTE_NAN_POLICY_* */
-	uint32_t         num_inputs;
-	uint32_t         num_outputs;
-	struct DLTensor* inputs;      /* borrowed for duration of launch_fn */
-	struct DLTensor* outputs;     /* borrowed for duration of launch_fn */
-	double           scalar_f64;
-	uint64_t         flags;       /* reserved: must be 0 in ABI 1.0 */
+	uint32_t  op_code;     /* COMPUTE_OP_* */
+	uint32_t  dtype_code;  /* COMPUTE_DTYPE_* */
+	uint32_t  fp_mode;     /* COMPUTE_FP_MODE_* */
+	uint32_t  nan_policy;  /* COMPUTE_NAN_POLICY_* */
+	uint32_t  num_inputs;
+	uint32_t  num_outputs;
+	DLTensor* inputs;      /* borrowed for duration of launch_fn */
+	DLTensor* outputs;     /* borrowed for duration of launch_fn */
+	double    scalar_f64;
+	uint64_t  flags;       /* reserved: must be 0 in ABI 1.0 */
 } compute_launch_req_t;
 
 typedef int32_t (*compute_alloc_fn)(void* user_data, uint64_t size_bytes, uint64_t align_bytes, compute_buffer_handle_t* out_handle);
