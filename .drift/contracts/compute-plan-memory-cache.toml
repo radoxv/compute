@@ -1,0 +1,135 @@
+drift = "0.3"
+id = "compute-plan-memory-cache"
+intent = "Verify MemoryPlanner liveness interval reuse, non-overlapping simultaneous workspace guarantees on chains and diamond DAGs, alignment and finite workspace limits, and KernelCache content-addressed keying with strict ISA-mask and precision/fusion isolation plus reject_full and LRU eviction policies."
+
+[use]
+profile = "compute-api@1"
+
+[scope]
+surface = "compute.plan.resources"
+writes = ["cache"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["plan/memory_planner.v", "plan/kernel_cache.v", "plan/plan_test.v", "plan/plan_laws_test.v"]
+
+[cases.memory-planner-sequential-chain-reuses-intervals]
+at = ["unit"]
+writes = []
+when.operation = "memplan_chain_reuse"
+when.text_arg = "chain_len=4,shape=[8],dtype=f64,bytes_per_node=64,align=64"
+when.int_input = 4
+when.int_arg = 8
+when.int_limit = 64
+then.ok = true
+then.error_code = ""
+then.int_output = 128
+then.int_secondary = 256
+then.text_output = "no_reuse_peak=256|savings=128|non_overlap=true"
+
+[cases.memory-planner-diamond-dag-no-simultaneous-overlap]
+at = ["unit"]
+writes = []
+when.operation = "memplan_diamond_non_overlap"
+when.text_arg = "diamond:in0->(b1,b2)->join->final,shape=[8],dtype=f64,bytes_per_node=64,align=64"
+when.int_input = 4
+when.int_arg = 8
+when.int_limit = 64
+then.ok = true
+then.error_code = ""
+then.int_output = 192
+then.int_secondary = 256
+then.text_output = "non_overlap=true|branches_disjoint=true|final_reused=true"
+
+[cases.memory-planner-invalid-config-and-limit-exceeded]
+at = ["unit"]
+writes = []
+when.operation = "memplan_errors"
+when.text_arg = "primary=finite_limit_below_peak"
+then.ok = false
+then.error_code = "67108"
+then.category = "limit_exceeded"
+then.text_output = "bad_align=67111|unset_reuse=67101|unset_limit=67101"
+
+[cases.memory-planner-alignment-rounding]
+at = ["unit"]
+writes = []
+when.operation = "memplan_alignment"
+when.text_arg = "shape=[5],dtype=f64,raw_bytes=40,align=64"
+when.int_input = 5
+when.int_arg = 64
+then.ok = true
+then.error_code = ""
+then.int_output = 64
+then.int_secondary = 40
+then.bool_output = true
+
+[cases.kernel-cache-config-and-signature-validation]
+at = ["unit"]
+writes = []
+when.operation = "kcache_validation"
+when.text_arg = "primary=unset_op_signature"
+then.ok = false
+then.error_code = "67113"
+then.category = "invalid_input"
+then.text_output = "bad_cfg=67101|unset_op=67113|unset_fp=67113|unset_order=67113|unset_dev=67113"
+
+[cases.kernel-cache-hit-miss-and-invalidate]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "kcache_hit_miss"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.text_output = "miss_none=true|hit_eq=true|inv_removed=true|len_after=0"
+
+[cases.kernel-cache-isa-mask-isolation]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "kcache_isa_isolation"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.text_output = "distinct_hash=true|distinct_tag=true|no_cross_hit=true"
+
+[cases.kernel-cache-precision-order-backend-and-fusion-isolation]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "kcache_precision_isolation"
+when.text_arg = "variants=base,fp_approx,nan_prop,dtype_f32,fusion_pn,order_col,backend_avx2,broadcast_true"
+then.ok = true
+then.error_code = ""
+then.int_output = 8
+then.bool_output = true
+then.text_output = "all_distinct=true|no_cross_hit=true"
+
+[cases.kernel-cache-reject-full-atomic]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "kcache_reject_full"
+when.int_limit = 2
+then.ok = false
+then.error_code = "67108"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.text_output = "evictions=0|existing_intact=true"
+
+[cases.kernel-cache-lru-eviction-order]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "kcache_lru_eviction"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.text_output = "a_present=true|b_evicted=true|c_present=true"
+
+[approval]
+behavior_ref = "dr2b:5ba44cdd209d"
+assurance_ref = "dr2a:9906189db212"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T09:29:16Z

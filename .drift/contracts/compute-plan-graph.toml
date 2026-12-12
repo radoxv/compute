@@ -1,0 +1,111 @@
+drift = "0.3"
+id = "compute-plan-graph"
+intent = "Verify fail-closed GraphConfig, ComputeGraph shape and dtype inference across elementwise broadcast, matmul, and reduction ops, arity and capacity bounds, error-atomic cycle detection for self/2-node/3-node cycles, valid acyclic rewiring, deterministic min-ID Kahn topological ordering, and output validation."
+
+[use]
+profile = "compute-api@1"
+
+[scope]
+surface = "compute.plan.graph"
+writes = ["graph"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["plan/plan.v", "plan/plan_test.v", "plan/plan_laws_test.v"]
+
+[cases.graph-config-zero-and-uninitialized-rejected]
+at = ["unit"]
+writes = []
+when.operation = "graph_config_zero"
+then.ok = false
+then.error_code = "67101"
+then.category = "invalid_input"
+then.text_output = "uninit=67102"
+
+[cases.graph-shape-dtype-inference-broadcast-matmul-reduction]
+at = ["unit"]
+writes = ["graph"]
+when.operation = "graph_infer_shapes"
+then.ok = true
+then.error_code = ""
+then.text_output = "bcast=2,3|mm=2,4|sum_rank=0|sum_numel=1|dot_rank=0|dot_numel=1"
+
+[cases.graph-shape-dtype-and-nan-param-rejected]
+at = ["unit"]
+writes = []
+when.operation = "graph_infer_errors"
+then.ok = false
+then.error_code = "67105"
+then.category = "invalid_input"
+then.text_output = "bcast_err=67105|mm_err=67105|dtype_err=67106|nan_param=67115"
+
+[cases.graph-invalid-node-arity-and-max-nodes-rejected]
+at = ["unit"]
+writes = ["graph"]
+when.operation = "graph_bounds_errors"
+when.int_limit = 3
+then.ok = false
+then.error_code = "67108"
+then.category = "limit_exceeded"
+then.int_output = 3
+then.text_output = "bad_id=67104|bad_arity=67104|rewire_input=67104"
+
+[cases.graph-self-loop-cycle-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "graph_cycle_self"
+then.ok = false
+then.error_code = "67103"
+then.category = "conflict"
+then.text_output = "unchanged=true"
+
+[cases.graph-two-node-cycle-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "graph_cycle_two"
+then.ok = false
+then.error_code = "67103"
+then.category = "conflict"
+then.text_output = "unchanged=true"
+
+[cases.graph-three-node-cycle-rejected-atomic]
+at = ["unit"]
+writes = []
+when.operation = "graph_cycle_three"
+then.ok = false
+then.error_code = "67103"
+then.category = "conflict"
+then.text_output = "unchanged=true"
+
+[cases.graph-valid-rewire-preserves-dag]
+at = ["unit"]
+writes = ["graph"]
+when.operation = "graph_valid_rewire"
+when.text_arg = "in0=[4],in1=[8],n2=scale(in0)->rewire(in1),n3=relu(n2)|bad_downstream_rollback"
+then.ok = true
+then.error_code = ""
+then.text_output = "in0_after=1|desc_numel=8|desc_bytes=64|bad_desc_err=67105|bad_desc_rolled_back=true|topo=0,1,2,3"
+
+[cases.graph-deterministic-kahn-topological-order]
+at = ["unit"]
+writes = ["graph"]
+when.operation = "graph_kahn_diamond"
+then.ok = true
+then.error_code = ""
+then.text_output = "order=0,1,2,3|into_match=true"
+
+[cases.graph-output-marking-and-empty-validation]
+at = ["unit"]
+writes = ["graph"]
+when.operation = "graph_outputs_empty"
+then.ok = false
+then.error_code = "67110"
+then.category = "invalid_input"
+then.text_output = "empty_val=67110|dup_out=67104|valid_after_mark=true"
+
+[approval]
+behavior_ref = "dr2b:0ee9733853b7"
+assurance_ref = "dr2a:6900b373aabe"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T09:29:16Z

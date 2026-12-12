@@ -1,0 +1,144 @@
+drift = "0.3"
+id = "compute-buffer-fence"
+intent = "Verify fail-closed DeviceConfig, host CPU allocation limits and hierarchical Budget enforcement, explicit Host/Device and Device/Device transfers with error atomicity, cross-device rejection, Fence lifetime pinning until completion, cooperative Context cancellation/timeout/failure waits, direct host CPU op execution with DLPack borrow export, and C-ABI BackendVTable conformance."
+
+[use]
+profile = "compute-api@1"
+
+[scope]
+surface = "compute.buffer"
+writes = ["device", "budget", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "buffer.v", "fence.v", "backend.v", "compute_backend_abi.h", "compute_test.v",
+  "compute_laws_test.v",
+]
+
+[cases.device-config-zero-and-invalid-rejected]
+at = ["unit"]
+writes = []
+when.operation = "device_config_invalid"
+when.text_arg = "primary=zero_config"
+then.ok = false
+then.error_code = "67001"
+then.category = "invalid_input"
+then.text_output = "zero=67001|bad_align=67006|sleep_zero=67001|yield_nonzero=67001"
+
+[cases.host-allocate-aligned-and-limits]
+at = ["unit"]
+writes = ["device"]
+when.operation = "host_alloc_limits"
+when.int_limit = 256
+when.int_arg = 128
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.text_output = "aligned128=true|too_big=67008|too_many=67008|final_bytes=0"
+
+[cases.host-budget-enforcement-and-parent-teardown]
+at = ["unit"]
+writes = ["device", "budget"]
+when.operation = "host_budget_hierarchy"
+when.text_arg = "primary=second_alloc_exceeds_parent_hard_limit|payload=64,align=64,charged=127"
+when.int_limit = 150
+when.int_input = 64
+when.int_arg = 64
+then.ok = false
+then.error_code = "67008"
+then.category = "limit_exceeded"
+then.int_output = 127
+then.text_output = "payload=64|charged=127|post_parent_close_err=67008|released_live=0"
+
+[cases.explicit-host-device-byte-and-tensor-roundtrip]
+at = ["unit"]
+writes = ["device", "out"]
+when.operation = "explicit_h2d_d2h"
+when.samples = [1.5, -2.25, 3.0, 4.75]
+then.ok = true
+then.error_code = ""
+then.text_output = "bytes_eq=true|tensor=1.5,-2.25,3,4.75|bad_len=67006|atomic=true"
+
+[cases.explicit-device-to-device-transfer-receipt]
+at = ["unit"]
+writes = ["device", "out"]
+when.operation = "explicit_d2d"
+when.samples = [10.0, 20.0, 30.0, 40.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 32
+then.text_output = "vals=10,20,30,40|dir=device_to_device"
+
+[cases.cross-device-direct-op-rejected-no-implicit-copy]
+at = ["unit"]
+writes = []
+when.operation = "cross_device_op_rejected"
+then.ok = false
+then.error_code = "67004"
+then.category = "invalid_input"
+then.text_output = "out_unchanged=true"
+
+[cases.fence-pinning-blocks-mutation-and-release-until-signal]
+at = ["unit"]
+writes = ["device"]
+when.operation = "fence_pin_lifecycle"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.text_output = "pin1=true|rel_err=67010|w_err=67010|r_err=67010|mv_err=67010|after_sig_pin0=true|double_sig=67011|rel_ok=true"
+
+[cases.fence-destroy-buffer-while-pinned-defers-free]
+at = ["unit"]
+writes = ["device"]
+when.operation = "fence_deferred_free"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.text_output = "handle_invalid=true|live_during_pin=1|live_after_signal=0"
+
+[cases.fence-wait-context-cancel-timeout-and-failure]
+at = ["unit"]
+writes = []
+when.operation = "fence_wait_outcomes"
+then.ok = true
+then.error_code = ""
+then.text_output = "sig_ok=true|cancel=67013|cancel_pin_kept=true|timeout=67014|timeout_pin_kept=true|failed=67012|fail_code=-7|uninit_ctx=67002"
+
+[cases.host-direct-op-execution-and-dlpack-borrow]
+at = ["unit"]
+writes = ["device", "out"]
+when.operation = "host_direct_op_dlpack"
+when.samples = [2.0, 4.0, 6.0, 8.0]
+when.samples_b = [1.0, 1.0, 1.0, 1.0]
+then.ok = true
+then.error_code = ""
+then.text_output = "add=3,5,7,9|scale=6,10,14,18|dlpack_ro=true|dlpack_eq=true"
+
+[cases.ffi-backend-vtable-abi-and-callback-validation]
+at = ["unit"]
+writes = []
+when.operation = "ffi_vtable_validation"
+when.text_arg = "primary=bad_abi_major_2"
+then.ok = false
+then.error_code = "67001"
+then.category = "invalid_input"
+then.text_output = "sz_ver=8|sz_buf=32|sz_xfer=32|sz_launch=56|off_in=24|off_out=32|off_sc=40|bad_abi=67001|missing_poll=67001"
+
+[cases.ffi-custom-backend-conformance-async-quiesce-and-fault]
+at = ["unit"]
+writes = ["device", "out"]
+when.operation = "ffi_custom_conformance"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+when.int_arg = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "manual_sig_err=67001|pinned_before_wait=true|after_wait_unpinned=true|quiesce_before_free=true|fault=67022|fault_pins=0|live=0"
+
+[approval]
+behavior_ref = "dr2b:3b0b786bbea7"
+assurance_ref = "dr2a:9cdbacca3cd9"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T09:29:16Z

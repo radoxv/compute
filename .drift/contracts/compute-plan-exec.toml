@@ -1,0 +1,136 @@
+drift = "0.3"
+id = "compute-plan-exec"
+intent = "Verify ExecutionPlan compilation policies, exact-numerics and FMA operator fusion for scale+add and matmul+add, non-fusion of multi-use and output intermediates, cross-device forbid_implicit vs explicit_copy transfer insertion, KernelCache hit reuse across compilations, reusable multi-run execution, workspace budget enforcement, whole-graph error atomicity under NaN/cancellation, and fail-closed non-CPU execution."
+
+[use]
+profile = "compute-api@1"
+
+[scope]
+surface = "compute.plan.exec"
+writes = ["cache", "out", "budget"]
+reads = []
+indirect = ["cost.v", "plan/plan.v", "plan/memory_planner.v", "plan/kernel_cache.v"]
+
+[bind]
+code = ["plan/execution_plan.v", "plan/plan_test.v", "plan/plan_laws_test.v"]
+
+[cases.compile-config-unset-policies-rejected]
+at = ["unit"]
+writes = []
+when.operation = "compile_config_invalid"
+when.text_arg = "primary=unset_fp_mode"
+then.ok = false
+then.error_code = "67101"
+then.category = "invalid_input"
+then.text_output = "unset_fp=67101|unset_fusion=67101|unset_xfer=67101|unset_sel=67101"
+
+[cases.compile-fuse-scale-add-exact-refinement]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_fuse_scale_add"
+when.text_arg = "disc=1+2^-27,1-2^-27,-1|orders=both"
+when.samples = [1.5, -2.0, 4.0, 0.5]
+when.samples_b = [10.0, 20.0, 30.0, 40.0]
+when.float_arg = 2.5
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.text_output = "unfused_steps=2|fused_steps=1|bit_exact=true|commuted_exact=true|disc_exact_zero=true|out=13.75,15,40,41.25"
+
+[cases.compile-fuse-matmul-add-exact-refinement]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_fuse_matmul_add"
+when.text_arg = "shape=2x2|bias_2d=1,2,3,4|bias_1d=1,2"
+when.samples = [1.0, 2.0, 3.0, 4.0]
+when.samples_b = [5.0, 6.0, 7.0, 8.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.text_output = "unfused_steps=2|fused_steps=1|bit_exact=true|bias1d_exact=true|out=20,24,46,54"
+
+[cases.compile-no-fusion-when-multi-use-or-output]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_no_fuse_shared_or_out"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 0
+then.text_output = "shared_fused=0|marked_out_fused=0|exact=true"
+
+[cases.compile-fma-contraction-policy]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_fuse_fma"
+when.text_arg = "alpha=1+2^-27,x=1-2^-27,y=-1.0|expected_fma=-2^-54"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.text_output = "matches_fma=true|differs_from_unfused=true"
+
+[cases.compile-cross-device-forbid-implicit-vs-insert-transfers]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "compile_cross_device_transfers"
+when.text_arg = "inputs=a(cpu:0,64x64),b(cpu:0,64x64)->matmul(gpu:0)|expected_steps=xfer_a,xfer_b,matmul"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 3
+then.text_output = "forbid_err=67107|explicit_transfers=2|total_steps=3|cpu_exec=false"
+
+[cases.compile-reuses-kernel-cache-across-plans]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "compile_cache_reuse"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "plan1_misses=2|plan2_hits=2"
+
+[cases.execute-plan-reusable-across-multiple-runs]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_reusable_plan"
+then.ok = true
+then.error_code = ""
+then.text_output = "run1=7,7,7,7|run2=14,14,14,14"
+
+[cases.execute-plan-with-budget-limit-exceeded-atomic]
+at = ["unit"]
+writes = ["cache", "budget"]
+when.operation = "exec_budget_limit"
+when.int_limit = 16
+then.ok = false
+then.error_code = "67108"
+then.category = "limit_exceeded"
+then.text_output = "out_unchanged=true"
+
+[cases.execute-plan-error-atomicity-nan-cancel-and-overlap]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "exec_error_atomicity"
+when.text_arg = "primary=nan_in_late_step_under_reject"
+then.ok = false
+then.error_code = "67115"
+then.category = "invalid_input"
+then.text_output = "nan_atomic=true|cancel_err=67118|cancel_atomic=true|overlap_err=67117|overlap_atomic=true"
+
+[cases.execute-non-cpu-plan-fails-closed]
+at = ["unit"]
+writes = ["cache"]
+when.operation = "exec_non_cpu_rejected"
+then.ok = false
+then.error_code = "67120"
+then.category = "unsupported"
+then.text_output = "cpu_exec=false|out_unchanged=true"
+
+[approval]
+behavior_ref = "dr2b:e4b00d2a88ba"
+assurance_ref = "dr2a:1a65acee89a2"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T09:29:16Z

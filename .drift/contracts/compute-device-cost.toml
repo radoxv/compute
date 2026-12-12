@@ -1,0 +1,141 @@
+drift = "0.3"
+id = "compute-device-cost"
+intent = "Verify honest host CPU capability discovery, bounded DeviceRegistry registration and error handling, explicit Roofline DeviceCostProfile validation, compute/memory/transfer cost equations, unified-memory zero transfer cost, and capability/cost-model device selection choosing CPU over GPU for small host workloads and GPU over CPU for heavy compute."
+
+[use]
+profile = "compute-api@1"
+
+[scope]
+surface = "compute.device"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["compute.v", "device.v", "cost.v", "compute_test.v", "compute_laws_test.v"]
+
+[cases.host-cpu-discovery-real-capabilities]
+at = ["unit"]
+writes = []
+when.operation = "host_discovery"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.text_output = "cpu=true|host_verified=true|caps_core=true|isa_match=true"
+
+[cases.registry-register-find-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "registry_basic"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "found_cuda=true|missing_vk=true|oob=67009"
+
+[cases.registry-duplicate-full-and-zero-rejected]
+at = ["unit"]
+writes = []
+when.operation = "registry_errors"
+when.int_limit = 2
+then.ok = false
+then.error_code = "67008"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.text_output = "dup=67020|zero=67002|bad_cap=67006"
+
+[cases.cost-profile-invalid-provenance-and-rates]
+at = ["unit"]
+writes = []
+when.operation = "cost_profile_invalid"
+when.text_arg = "primary=unavailable_provenance"
+then.ok = false
+then.error_code = "67001"
+then.category = "invalid_input"
+then.text_output = "unavail=67001|zero_gflops=67001|nan_bw=67018"
+
+[cases.roofline-compute-bound-vs-memory-bound]
+at = ["unit"]
+writes = []
+when.operation = "roofline_bounds"
+when.text_arg = "profile=cuda:0,peak=100,mem_bw=50,xfer_bw=25,launch=1000,xfer_oh=5000,unified=false|cb=10000,2000,0,0,local|mb=1000,2000,1000,1000,host"
+when.samples = [100.0, 50.0, 25.0, 1000.0, 5000.0]
+when.samples_b = [10000.0, 2000.0, 1000.0, 2000.0, 1000.0, 1000.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1100
+then.int_secondary = 11120
+then.text_output = "cb_mem=false|mb_mem=true|ridge=2|prov=estimated"
+
+[cases.roofline-unified-memory-zero-transfer]
+at = ["unit"]
+writes = []
+when.operation = "roofline_unified"
+when.text_arg = "profile=cpu:0,peak=20,mem_bw=40,xfer_bw=40,launch=200,xfer_oh=9999,unified=true|in=cpu:0|out=cpu:0"
+when.int_input = 4096
+when.int_arg = 4096
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 0
+then.bool_output = true
+
+[cases.select-small-host-workload-chooses-cpu-not-gpu]
+at = ["unit"]
+writes = []
+when.operation = "select_small_host"
+when.text_arg = "cpu=20,40,40,200,0,unified|gpu=2000,500,16,10000,15000,discrete|in=cpu:0|out=cpu:0|policy=min_total_cost"
+when.samples = [4000.0, 8000.0, 4096.0, 4096.0, 8192.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 400
+then.text_output = "chosen=cpu:0|eligible=2"
+
+[cases.select-large-compute-workload-chooses-gpu]
+at = ["unit"]
+writes = []
+when.operation = "select_large_compute"
+when.text_arg = "cpu=20,40,40,200,0,unified|gpu=2000,500,16,10000,15000,discrete|in=cpu:0|out=cpu:0|policy=min_total_cost"
+when.samples = [2000000000.0, 16000000.0, 8000000.0, 4000000.0, 16000000.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1790000
+then.text_output = "chosen=cuda:0|eligible=2"
+
+[cases.select-capability-and-memory-exclusion]
+at = ["unit"]
+writes = []
+when.operation = "select_exclusions"
+when.text_arg = "primary=none_eligible_cap_or_mem|gpu_no_f64_or_small_mem"
+then.ok = false
+then.error_code = "67005"
+then.category = "unsupported"
+then.text_output = "cap_fallback_cpu=true|mem_fallback_cpu=true|none_eligible=67005"
+
+[cases.select-prefer-host-min-compute-and-strict-device]
+at = ["unit"]
+writes = []
+when.operation = "select_policies"
+when.text_arg = "cpu=20,40,40,200,0,unified|gpu=2000,500,16,10000,15000,discrete|strict_target=cuda:0|missing_target=vulkan:0"
+then.ok = true
+then.error_code = ""
+then.text_output = "prefer_host=cpu:0|min_compute=cuda:0|strict_cuda=cuda:0|strict_missing=67021"
+
+[cases.select-unset-policy-and-duplicate-devices-rejected]
+at = ["unit"]
+writes = []
+when.operation = "select_invalid"
+when.text_arg = "primary=unset_policy"
+then.ok = false
+then.error_code = "67001"
+then.category = "invalid_input"
+then.text_output = "unset=67001|empty=67001|dup=67020|strict_no_target=67001"
+
+[approval]
+behavior_ref = "dr2b:d19215c4eb7f"
+assurance_ref = "dr2a:0caeac31e35c"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T09:29:16Z
