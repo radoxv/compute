@@ -81,7 +81,7 @@ ext-probe: vmod-shim
 lint:
 	@test -n '$(VLINT)' || { echo 'vlint not found in PATH' >&2; exit 2; }
 	'$(VLINT)' check-config --config vlint.toml .
-	'$(VLINT)' --config vlint.toml .
+	'$(VLINT)' --config vlint.toml --fail-on-warn --check-suppressions .
 
 check-imports:
 	python3 tools/check_imports.py
