@@ -1009,3 +1009,108 @@ fn test_custom_backend_validation_and_d2h_atomicity() {
 	assert st2.fence_destroy_count == 1
 	assert !b2.is_pinned() && !b2_out.is_pinned()
 }
+
+fn test_direct_op_forbid_and_allow_overlap_atomicity() {
+	cfg := DeviceConfig{
+		max_buffer_bytes:   1024 * 1024
+		default_alignment:  64
+		max_live_buffers:   16
+		max_pins_per_fence: 8
+		wait_policy:        .yield_only
+	}
+	mut dev := new_host_cpu_device(cfg) or { panic('dev') }
+	defer {
+		dev.destroy()
+	}
+	s := tensor.shape_1d(4) or { panic('s') }
+	vals_a := [-3.0, 2.0, -1.0, 4.0]
+	vals_b := [1.0, 1.0, 1.0, 1.0]
+	defer {
+		unsafe {
+			vals_a.free()
+			vals_b.free()
+		}
+	}
+	mut ta := tensor.from_slice[f64](vals_a, s, .row_major) or { panic('ta') }
+	defer {
+		ta.destroy()
+	}
+	mut tb := tensor.from_slice[f64](vals_b, s, .row_major) or { panic('tb') }
+	defer {
+		tb.destroy()
+	}
+	mut buf_a := copy_tensor_to_device_f64(mut dev, ta.as_view() or { panic('va') }, .row_major) or {
+		panic('buf_a')
+	}
+	defer {
+		buf_a.destroy()
+	}
+	mut buf_b := copy_tensor_to_device_f64(mut dev, tb.as_view() or { panic('vb') }, .row_major) or {
+		panic('buf_b')
+	}
+	defer {
+		buf_b.destroy()
+	}
+	ctx := bctx.background()
+	forbid_opts := DirectOpOptions{
+		fp_mode:      .strict
+		nan_policy:   .reject
+		alias_policy: .forbid_overlap
+		scalar_f64:   2.0
+	}
+	if mut f := dev.run_unary_f64(&ctx, .relu, mut buf_a, &buf_a, forbid_opts) {
+		f.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_overlap_denied)
+	}
+	if mut f := dev.run_binary_f64(&ctx, .axpy, mut buf_a, &buf_a, &buf_b, forbid_opts) {
+		f.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_overlap_denied)
+	}
+	if mut f := dev.run_binary_f64(&ctx, .axpy, mut buf_a, &buf_b, &buf_a, forbid_opts) {
+		f.destroy()
+		assert false
+	} else {
+		assert_err_code(err, err_overlap_denied)
+	}
+	// Rejected aliased ops must leave buf_a bit-for-bit unchanged.
+	mut unchanged := copy_tensor_to_host_f64(&buf_a, .row_major) or { panic('unchanged') }
+	defer {
+		unchanged.destroy()
+	}
+	for i := i64(0); i < 4; i++ {
+		assert (unchanged.at_1d(i) or { panic('at') }) == vals_a[i]
+	}
+
+	// Explicit .allow_overlap succeeds in-place for both unary .relu and binary .axpy.
+	allow_opts := DirectOpOptions{
+		fp_mode:      .strict
+		nan_policy:   .reject
+		alias_policy: .allow_overlap
+		scalar_f64:   2.0
+	}
+	mut f_relu := dev.run_unary_f64(&ctx, .relu, mut buf_a, &buf_a, allow_opts) or {
+		panic('relu allow')
+	}
+	defer {
+		f_relu.destroy()
+	}
+	mut f_axpy := dev.run_binary_f64(&ctx, .axpy, mut buf_a, &buf_a, &buf_b, allow_opts) or {
+		panic('axpy allow')
+	}
+	defer {
+		f_axpy.destroy()
+	}
+	mut after := copy_tensor_to_host_f64(&buf_a, .row_major) or { panic('after') }
+	defer {
+		after.destroy()
+	}
+	// relu([-3, 2, -1, 4]) = [0, 2, 0, 4]; axpy(2.0, [0, 2, 0, 4], [1, 1, 1, 1]) = [1, 5, 1, 9]
+	assert (after.at_1d(0) or { panic('0') }) == 1.0
+	assert (after.at_1d(1) or { panic('1') }) == 5.0
+	assert (after.at_1d(2) or { panic('2') }) == 1.0
+	assert (after.at_1d(3) or { panic('3') }) == 9.0
+}
