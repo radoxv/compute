@@ -4,6 +4,7 @@ All notable changes to `radoxv/compute` are documented in this file.
 
 ## [Unreleased]
 
+- Enable CI ThreadSanitizer (`run_tsan: true`) for concurrent test suites.
 - Implement root module `compute` (real host CPU capability discovery via
   `kernels.cpu`, bounded `DeviceRegistry`, versioned C99 `compute_backend_abi.h`
   and `BackendVTable`, budgeted `DeviceBuffer` with explicit `.row_major`/
