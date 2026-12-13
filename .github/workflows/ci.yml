@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: radoxv/.github/.github/workflows/v-library-ci.yml@e03c7753329ebe9abacca39dba4211521187fcdc # v1.0.3
+    uses: radoxv/.github/.github/workflows/v-library-ci.yml@55a2762e2b77d792a76e167cabc09ab89eb48d27 # v1.0.4
     with:
       v_deps: 'radoxv/base@v0.2.3:base,radoxv/memory@v0.1.1:memory,radoxv/kernels@v0.2.1:kernels,radoxv/tensor@v0.1.0:tensor'
       run_ext_probe: true
