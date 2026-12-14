@@ -16,6 +16,18 @@ and contract compliance through layered, non-overlapping gates.
 | Semantic Lint | `make lint` | Runs `vlint check-config` and full-tree `vlint --config vlint.toml .` with 0 diagnostics |
 | DRIFT Contracts & Mutants | `make drift-check`, `make drift-gate`, `make bridge-provenance` | Validates `.drift/` schema/bindings, executes `tools/drift/tests/` under `-W -gc none` against the SHA-256-verified `drift_v` bridge, and runs `drift gate` with contract-mutant discrimination |
 
+## Local vs Linux CI Parity (`make check` vs `make check-ci`)
+
+`make check` intentionally omits `tsan` so contributors without Linux GCC TSan
+experience zero drift, while shared CI runs `make tsan` (`run_tsan: true` in
+`.github/workflows/ci.yml`). For full Linux CI parity locally, run:
+
+```sh
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci
+```
+
+`make check-ci` is equivalent to `make check && make tsan`.
+
 ## Oracle & Seed Discipline
 
 - **Independent oracles:** law and differential tests compute Roofline bounds
