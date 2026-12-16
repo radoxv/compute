@@ -32,6 +32,7 @@ mut:
 	poll_ticks_to_signal int
 	fail_fence_code      i32
 	quiesced_before_free bool
+	free_before_quiesce  bool
 	saw_fence_destroy    bool
 	saw_free_after_dest  bool
 }
@@ -74,6 +75,8 @@ fn fake_free(ud voidptr, h BackendBufferHandle) {
 	if st.saw_fence_destroy {
 		st.saw_free_after_dest = true
 		st.quiesced_before_free = true
+	} else {
+		st.free_before_quiesce = true
 	}
 	st.mtx.unlock()
 	if h.raw != unsafe { nil } {
@@ -593,6 +596,7 @@ fn test_ffi_custom_backend_conformance_and_quiesce() {
 	din.destroy()
 	dout.destroy()
 	fence.destroy()
+	assert !st.free_before_quiesce
 	assert st.quiesced_before_free
 	assert st.free_count == 2
 	assert dev.live_buffers() == 0
@@ -600,13 +604,22 @@ fn test_ffi_custom_backend_conformance_and_quiesce() {
 
 // --- Multi-threaded concurrency & deadlock-freedom tests (TSan verified) ---
 
+struct StartBarrier {
+mut:
+	mtx   &sync.Mutex = unsafe { nil }
+	ready int
+	go    bool
+}
+
 struct CopyWorkerArgs {
 mut:
+	barrier         &StartBarrier
 	dev_a           &DeviceContext
 	buf_a           &DeviceBuffer
 	dev_b           &DeviceContext
 	buf_b           &DeviceBuffer
-	iters           int
+	target_ok       int
+	max_attempts    int
 	ok_count        int
 	errs            int
 	unexpected_errs int
@@ -614,8 +627,27 @@ mut:
 
 fn copy_worker(w_ptr voidptr) {
 	mut args := unsafe { &CopyWorkerArgs(w_ptr) }
-	for i := 0; i < args.iters; i++ {
-		if _ := copy_between_devices(mut args.dev_b, mut args.buf_b, args.dev_a, args.buf_a) {
+	args.barrier.mtx.lock()
+	args.barrier.ready++
+	if args.barrier.ready >= 2 {
+		args.barrier.go = true
+	}
+	args.barrier.mtx.unlock()
+	for {
+		args.barrier.mtx.lock()
+		started := args.barrier.go
+		args.barrier.mtx.unlock()
+		if started {
+			break
+		}
+		time.sleep(time.Duration(1000))
+	}
+	for attempts := 0; args.ok_count < args.target_ok && attempts < args.max_attempts; attempts++ {
+		if rec := copy_between_devices(mut args.dev_b, mut args.buf_b, args.dev_a, args.buf_a) {
+			if rec.direction != .device_to_device || rec.bytes_transferred != 64 {
+				args.unexpected_errs++
+				break
+			}
 			args.ok_count++
 		} else {
 			code := errors.code_of(err)
@@ -623,7 +655,10 @@ fn copy_worker(w_ptr voidptr) {
 			args.errs++
 			if code != err_buffer_in_use {
 				args.unexpected_errs++
+				break
 			}
+			// Yield briefly on contention so neither worker starves under arbitrary OS/TSan scheduling.
+			time.sleep(time.Duration(10_000))
 		}
 	}
 }
@@ -652,22 +687,46 @@ fn test_concurrent_opposing_copy_between_devices() {
 	defer {
 		buf_b.destroy()
 	}
+	mut init_a := []u8{len: 64, cap: 64, init: u8(0x11)}
+	mut init_b := []u8{len: 64, cap: 64, init: u8(0x22)}
+	defer {
+		unsafe {
+			init_a.free()
+			init_b.free()
+		}
+	}
+	copy_bytes_to_device(mut buf_a, init_a) or { panic('init buf_a') }
+	copy_bytes_to_device(mut buf_b, init_b) or { panic('init buf_b') }
+
+	mut barrier := &StartBarrier{
+		mtx: sync.new_mutex()
+	}
+	defer {
+		unsafe {
+			free(voidptr(barrier.mtx))
+			free(voidptr(barrier))
+		}
+	}
 	mut w1 := &CopyWorkerArgs{
-		dev_a: &dev_a
-		buf_a: &buf_a
-		dev_b: &dev_b
-		buf_b: &buf_b
-		iters: 40
+		barrier:      barrier
+		dev_a:        &dev_a
+		buf_a:        &buf_a
+		dev_b:        &dev_b
+		buf_b:        &buf_b
+		target_ok:    40
+		max_attempts: 100000
 	}
 	defer {
 		unsafe { free(voidptr(w1)) }
 	}
 	mut w2 := &CopyWorkerArgs{
-		dev_a: &dev_b
-		buf_a: &buf_b
-		dev_b: &dev_a
-		buf_b: &buf_a
-		iters: 40
+		barrier:      barrier
+		dev_a:        &dev_b
+		buf_a:        &buf_b
+		dev_b:        &dev_a
+		buf_b:        &buf_a
+		target_ok:    40
+		max_attempts: 100000
 	}
 	defer {
 		unsafe { free(voidptr(w2)) }
@@ -676,8 +735,29 @@ fn test_concurrent_opposing_copy_between_devices() {
 	t2 := spawn copy_worker(voidptr(w2))
 	t1.wait()
 	t2.wait()
-	assert w1.ok_count > 0 && w2.ok_count > 0
+	assert w1.ok_count == 40 && w2.ok_count == 40
 	assert w1.unexpected_errs == 0 && w2.unexpected_errs == 0
+	assert buf_a.pin_count() == 0 && buf_b.pin_count() == 0
+
+	// Both buffers must contain an intact, untorn original payload (all 0x11 or all 0x22).
+	mut out_a := []u8{len: 64, cap: 64}
+	mut out_b := []u8{len: 64, cap: 64}
+	defer {
+		unsafe {
+			out_a.free()
+			out_b.free()
+		}
+	}
+	copy_bytes_to_host(mut out_a, &buf_a) or { panic('read buf_a') }
+	copy_bytes_to_host(mut out_b, &buf_b) or { panic('read buf_b') }
+	fa := out_a[0]
+	fb := out_b[0]
+	assert fa == u8(0x11) || fa == u8(0x22)
+	assert fa == fb
+	for i := 0; i < 64; i++ {
+		assert out_a[i] == fa
+		assert out_b[i] == fb
+	}
 }
 
 fn signal_worker(f_ptr voidptr) {
@@ -1113,4 +1193,493 @@ fn test_direct_op_forbid_and_allow_overlap_atomicity() {
 	assert (after.at_1d(1) or { panic('1') }) == 5.0
 	assert (after.at_1d(2) or { panic('2') }) == 1.0
 	assert (after.at_1d(3) or { panic('3') }) == 9.0
+}
+
+fn fake_alloc_null_raw(ud voidptr, sz u64, al u64, out &BackendBufferHandle) i32 {
+	mut st := unsafe { &FakeProviderState(ud) }
+	st.mtx.lock()
+	st.alloc_count++
+	st.mtx.unlock()
+	unsafe {
+		*out = BackendBufferHandle{
+			raw:         unsafe { nil }
+			size_bytes:  sz
+			align_bytes: al
+			device_type: tensor.dl_device_cuda
+			device_id:   0
+		}
+	}
+	return 0
+}
+
+fn fake_alloc_virtual(ud voidptr, sz u64, al u64, out &BackendBufferHandle) i32 {
+	mut st := unsafe { &FakeProviderState(ud) }
+	st.mtx.lock()
+	st.alloc_count++
+	id := st.alloc_count
+	st.mtx.unlock()
+	unsafe {
+		*out = BackendBufferHandle{
+			raw:         voidptr(uint(0x1000 * id))
+			size_bytes:  sz
+			align_bytes: al
+			device_type: tensor.dl_device_cuda
+			device_id:   0
+		}
+	}
+	return 0
+}
+
+fn fake_free_virtual(ud voidptr, _ BackendBufferHandle) {
+	mut st := unsafe { &FakeProviderState(ud) }
+	st.mtx.lock()
+	st.free_count++
+	st.mtx.unlock()
+}
+
+fn test_hardening_null_handle_alloc_overflow_custom_nan_scalar_and_matmul_overlap() {
+	ctx := bctx.background()
+	// 1. Custom alloc_fn returning rc==0 with raw==nil must NOT invoke free_fn with nil.
+	{
+		desc := new_device_descriptor(tensor.Device{ kind: .cuda, id: 0 }, cap_f64 | cap_elementwise,
+			0, 4096, 64) or { panic('desc') }
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   4
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut st := FakeProviderState{
+			mtx: sync.new_mutex()
+		}
+		defer {
+			unsafe { free(voidptr(st.mtx)) }
+		}
+		vt := BackendVTable{
+			...make_fake_vtable(mut st)
+			alloc_fn: fake_alloc_null_raw
+		}
+		mut dev := new_custom_device(desc, vt, cfg) or { panic('dev') }
+		defer {
+			dev.destroy()
+		}
+		if _ := dev.allocate(64) {
+			assert false
+		} else {
+			assert_err_code(err, err_provider_failed)
+		}
+		assert st.alloc_count == 1
+		assert st.free_count == 0
+		assert dev.live_buffers() == 0
+		assert dev.allocated_bytes() == 0
+	}
+
+	// 2. Cumulative allocated_bytes u64 overflow fails closed with err_overflow and preserves accounting (64-bit int).
+	if u64(max_int) > max_u64 / 3 {
+		big := u64(max_int)
+		desc := new_device_descriptor(tensor.Device{ kind: .cuda, id: 0 }, cap_f64 | cap_elementwise,
+			0, big, 64) or { panic('desc') }
+		cfg := DeviceConfig{
+			max_buffer_bytes:   big
+			default_alignment:  64
+			max_live_buffers:   4
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut st := FakeProviderState{
+			mtx: sync.new_mutex()
+		}
+		defer {
+			unsafe { free(voidptr(st.mtx)) }
+		}
+		vt := BackendVTable{
+			...make_fake_vtable(mut st)
+			alloc_fn: fake_alloc_virtual
+			free_fn:  fake_free_virtual
+		}
+		mut dev := new_custom_device(desc, vt, cfg) or { panic('dev') }
+		defer {
+			dev.destroy()
+		}
+		mut b1 := dev.allocate(big) or { panic('b1') }
+		defer {
+			b1.destroy()
+		}
+		mut b2 := dev.allocate(big) or { panic('b2') }
+		defer {
+			b2.destroy()
+		}
+		assert dev.live_buffers() == 2
+		assert dev.allocated_bytes() == big + big
+		if mut b3 := dev.allocate(big) {
+			b3.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_overflow)
+		}
+		assert dev.live_buffers() == 2
+		assert dev.allocated_bytes() == big + big
+		assert st.alloc_count == 2
+	}
+
+	// 3. Custom backend run_unary_f64(.scale) and run_binary_f64(.axpy) reject non-finite scalar_f64 under .reject.
+	{
+		desc := new_device_descriptor(tensor.Device{ kind: .cuda, id: 0 }, cap_f64 | cap_elementwise,
+			0, 4096, 64) or { panic('desc') }
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   8
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut st := FakeProviderState{
+			mtx: sync.new_mutex()
+		}
+		defer {
+			unsafe { free(voidptr(st.mtx)) }
+		}
+		vt := make_fake_vtable(mut st)
+		mut dev := new_custom_device(desc, vt, cfg) or { panic('dev') }
+		defer {
+			dev.destroy()
+		}
+		s := tensor.shape_1d(4) or { panic('s') }
+		mut din := dev.allocate_tensor(s, .f64, .row_major) or { panic('din') }
+		defer {
+			din.destroy()
+		}
+		mut dout := dev.allocate_tensor(s, .f64, .row_major) or { panic('dout') }
+		defer {
+			dout.destroy()
+		}
+		if mut f := dev.run_unary_f64(&ctx, .scale, mut dout, &din, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .forbid_overlap
+			scalar_f64:   math.nan()
+		}) {
+			f.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		if mut f := dev.run_unary_f64(&ctx, .scale, mut dout, &din, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .forbid_overlap
+			scalar_f64:   math.inf(1)
+		}) {
+			f.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		if mut f := dev.run_binary_f64(&ctx, .axpy, mut dout, &din, &din, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .forbid_overlap
+			scalar_f64:   math.inf(-1)
+		}) {
+			f.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		assert st.launch_count == 0
+		assert !din.is_pinned() && !dout.is_pinned()
+	}
+
+	// 4. Host CPU direct .matmul honors .forbid_overlap and supports .allow_overlap atomically.
+	{
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   8
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut dev := new_host_cpu_device(cfg) or { panic('dev') }
+		defer {
+			dev.destroy()
+		}
+		s22 := tensor.shape_2d(2, 2) or { panic('s22') }
+		va := [1.0, 2.0, 3.0, 4.0]
+		vb := [2.0, 0.0, 1.0, 2.0]
+		defer {
+			unsafe {
+				va.free()
+				vb.free()
+			}
+		}
+		mut ta := tensor.from_slice[f64](va, s22, .row_major) or { panic('ta') }
+		defer {
+			ta.destroy()
+		}
+		mut tb := tensor.from_slice[f64](vb, s22, .row_major) or { panic('tb') }
+		defer {
+			tb.destroy()
+		}
+		mut ba := copy_tensor_to_device_f64(mut dev, ta.as_view() or { panic('va') }, .row_major) or {
+			panic('ba')
+		}
+		defer {
+			ba.destroy()
+		}
+		mut bb := copy_tensor_to_device_f64(mut dev, tb.as_view() or { panic('vb') }, .row_major) or {
+			panic('bb')
+		}
+		defer {
+			bb.destroy()
+		}
+		if mut f := dev.run_binary_f64(&ctx, .matmul, mut ba, &ba, &bb, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .forbid_overlap
+		}) {
+			f.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_overlap_denied)
+		}
+		mut fm := dev.run_binary_f64(&ctx, .matmul, mut ba, &ba, &bb, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .allow_overlap
+		}) or { panic('matmul allow_overlap') }
+		fm.destroy()
+		mut host := copy_tensor_to_host_f64(&ba, .row_major) or { panic('host') }
+		defer {
+			host.destroy()
+		}
+		// [[1,2],[3,4]] @ [[2,0],[1,2]] = [[4,4],[10,8]]
+		assert (host.at_2d(0, 0) or { panic('00') }) == 4.0
+		assert (host.at_2d(0, 1) or { panic('01') }) == 4.0
+		assert (host.at_2d(1, 0) or { panic('10') }) == 10.0
+		assert (host.at_2d(1, 1) or { panic('11') }) == 8.0
+
+		// Right-hand aliasing (out == b) and self-squaring (out == a == b), plus col_major and NaN atomicity.
+		mut fm_rhs := dev.run_binary_f64(&ctx, .matmul, mut bb, &ba, &bb, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .allow_overlap
+		}) or { panic('matmul out==b') }
+		fm_rhs.destroy()
+		mut host_rhs := copy_tensor_to_host_f64(&bb, .row_major) or { panic('host_rhs') }
+		defer {
+			host_rhs.destroy()
+		}
+		// [[4,4],[10,8]] @ [[2,0],[1,2]] = [[12,8],[28,16]]
+		assert (host_rhs.at_2d(0, 0) or { panic('r00') }) == 12.0
+		assert (host_rhs.at_2d(0, 1) or { panic('r01') }) == 8.0
+		assert (host_rhs.at_2d(1, 0) or { panic('r10') }) == 28.0
+		assert (host_rhs.at_2d(1, 1) or { panic('r11') }) == 16.0
+
+		mut ba_cm := copy_tensor_to_device_f64(mut dev, ta.as_view() or { panic('va_cm') },
+			.col_major) or { panic('ba_cm') }
+		defer {
+			ba_cm.destroy()
+		}
+		mut fm_sq := dev.run_binary_f64(&ctx, .matmul, mut ba_cm, &ba_cm, &ba_cm, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .allow_overlap
+		}) or { panic('matmul self col_major') }
+		fm_sq.destroy()
+		mut host_sq := copy_tensor_to_host_f64(&ba_cm, .row_major) or { panic('host_sq') }
+		defer {
+			host_sq.destroy()
+		}
+		// [[1,2],[3,4]]^2 = [[7,10],[15,22]]
+		assert (host_sq.at_2d(0, 0) or { panic('s00') }) == 7.0
+		assert (host_sq.at_2d(0, 1) or { panic('s01') }) == 10.0
+		assert (host_sq.at_2d(1, 0) or { panic('s10') }) == 15.0
+		assert (host_sq.at_2d(1, 1) or { panic('s11') }) == 22.0
+
+		vnan := [1.0, math.nan(), 1.0, 1.0]
+		defer {
+			unsafe { vnan.free() }
+		}
+		mut tnan := tensor.from_slice[f64](vnan, s22, .row_major) or { panic('tnan') }
+		defer {
+			tnan.destroy()
+		}
+		mut bnan := copy_tensor_to_device_f64(mut dev, tnan.as_view() or { panic('vnan') },
+			.row_major) or { panic('bnan') }
+		defer {
+			bnan.destroy()
+		}
+		if mut f := dev.run_binary_f64(&ctx, .matmul, mut ba, &ba, &bnan, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .allow_overlap
+		}) {
+			f.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_nan_or_inf)
+		}
+		mut host_after_nan := copy_tensor_to_host_f64(&ba, .row_major) or { panic('after_nan') }
+		defer {
+			host_after_nan.destroy()
+		}
+		assert (host_after_nan.at_2d(0, 0) or { panic('n00') }) == 4.0
+		assert (host_after_nan.at_2d(0, 1) or { panic('n01') }) == 4.0
+		assert (host_after_nan.at_2d(1, 0) or { panic('n10') }) == 10.0
+		assert (host_after_nan.at_2d(1, 1) or { panic('n11') }) == 8.0
+	}
+
+	// 5. Out-of-order refcount teardown (dev.destroy() before pinned buf.destroy() before fence.destroy()) under -gc none.
+	{
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   4
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut parent := resources.new_budget(resources.BudgetOptions{
+			limits:            resources.Limits{
+				soft: resources.finite_limit(4096)
+				hard: resources.finite_limit(4096)
+			}
+			max_active_leases: 4
+		}) or { panic('parent') }
+		defer {
+			parent.destroy()
+		}
+		mut dev := new_host_cpu_device_with_budget(cfg, mut parent) or { panic('dev') }
+		mut buf := dev.allocate(64) or { panic('buf') }
+		mut fence := dev.new_pending_fence() or { panic('fence') }
+		fence.pin_buffer(mut buf) or { panic('pin') }
+		dev.destroy()
+		assert !dev.is_valid()
+		assert parent.used() > 0
+		buf.destroy()
+		assert !buf.is_valid()
+		assert parent.used() > 0
+		fence.destroy()
+		assert !fence.is_valid()
+		assert parent.used() == 0
+	}
+	{
+		desc := new_device_descriptor(tensor.Device{ kind: .cuda, id: 0 }, cap_f64 | cap_elementwise | cap_async_fence,
+			0, 4096, 64) or { panic('desc') }
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   4
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut st := FakeProviderState{
+			mtx:                  sync.new_mutex()
+			async_mode:           true
+			poll_ticks_to_signal: 100
+		}
+		defer {
+			unsafe { free(voidptr(st.mtx)) }
+		}
+		vt := make_fake_vtable(mut st)
+		mut dev := new_custom_device(desc, vt, cfg) or { panic('dev') }
+		s := tensor.shape_1d(4) or { panic('s') }
+		mut din := dev.allocate_tensor(s, .f64, .row_major) or { panic('din') }
+		mut dout := dev.allocate_tensor(s, .f64, .row_major) or { panic('dout') }
+		mut fence := dev.run_unary_f64(&ctx, .scale, mut dout, &din, DirectOpOptions{
+			fp_mode:      .strict
+			nan_policy:   .reject
+			alias_policy: .forbid_overlap
+			scalar_f64:   2.0
+		}) or { panic('launch') }
+		dev.destroy()
+		din.destroy()
+		dout.destroy()
+		assert st.free_count == 0
+		fence.destroy()
+		assert !st.free_before_quiesce
+		assert st.quiesced_before_free
+		assert st.free_count == 2
+		assert st.fence_destroy_count == 1
+	}
+
+	// 6. Oversized zero-stride broadcast view fails closed BEFORE staging allocation in copy_tensor_to_device_f64.
+	{
+		cfg := DeviceConfig{
+			max_buffer_bytes:   4096
+			default_alignment:  64
+			max_live_buffers:   4
+			max_pins_per_fence: 4
+			wait_policy:        .yield_only
+		}
+		mut dev := new_host_cpu_device(cfg) or { panic('dev') }
+		defer {
+			dev.destroy()
+		}
+		s1 := tensor.shape_1d(1) or { panic('s1') }
+		mut t1 := tensor.full[f64](s1, 1.0, .row_major) or { panic('t1') }
+		defer {
+			t1.destroy()
+		}
+		v1 := t1.as_view() or { panic('v1') }
+		huge_bcast := v1.broadcast_to(tensor.shape_1d(i64(1) << 60) or { panic('huge_shape') }) or {
+			panic('bcast')
+		}
+		if mut b := copy_tensor_to_device_f64(mut dev, huge_bcast, .row_major) {
+			b.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_size)
+		}
+		over_limit_bcast := v1.broadcast_to(tensor.shape_1d(1024) or { panic('s1024') }) or {
+			panic('bcast2')
+		}
+		if mut b := copy_tensor_to_device_f64(mut dev, over_limit_bcast, .row_major) {
+			b.destroy()
+			assert false
+		} else {
+			assert_err_code(err, err_limit_exceeded)
+		}
+		assert dev.live_buffers() == 0
+	}
+
+	// 7. Extreme finite Roofline rates whose ridge_point overflows f64 to +Inf fail closed with err_overflow.
+	{
+		desc := host_cpu_descriptor()
+		prof := new_cost_profile(desc, 1e308, 0.1, 1.0, 0, 0, .estimated) or { panic('prof') }
+		w := WorkloadSpec{
+			flops:                 1
+			memory_bytes:          1
+			required_capabilities: cap_f64
+			input_device:          tensor.cpu_device()
+			output_device:         tensor.cpu_device()
+			working_set_bytes:     8
+		}
+		if _ := estimate_cost(prof, w) {
+			assert false
+		} else {
+			assert_err_code(err, err_overflow)
+		}
+	}
+
+	// 8. Half-configured async BackendVTable (fence_poll_fn without fence_destroy_fn) fails closed.
+	{
+		desc := new_device_descriptor(tensor.Device{ kind: .cuda, id: 0 }, cap_f64 | cap_elementwise,
+			0, 4096, 64) or { panic('desc') }
+		mut st := FakeProviderState{
+			mtx: sync.new_mutex()
+		}
+		defer {
+			unsafe { free(voidptr(st.mtx)) }
+		}
+		bad_vt := BackendVTable{
+			...make_fake_vtable(mut st)
+			fence_destroy_fn: unsafe { nil }
+		}
+		if _ := bad_vt.validate(desc) {
+			assert false
+		} else {
+			assert_err_code(err, err_invalid_policy)
+		}
+	}
 }

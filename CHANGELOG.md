@@ -4,6 +4,20 @@ All notable changes to `radoxv/compute` are documented in this file.
 
 ## [Unreleased]
 
+- Harden `compute` (`buffer.v`, `backend.v`, `cost.v`, `compute_backend_abi.h`):
+  - Check cumulative `allocated_bytes` for `u64` overflow in `DeviceContext.allocate_aligned` (`err_overflow`).
+  - Never invoke custom `BackendVTable.free_fn` for a returned handle with `raw == nil`, and reject half-configured async vtables (`fence_poll_fn != nil` with `fence_destroy_fn == nil`).
+  - Reject non-finite `DirectOpOptions.scalar_f64` under `kernels.NanPolicy.reject` before custom backend launch for `.scale` and `.axpy`.
+  - Support explicit `.allow_overlap` atomically in host CPU direct `.matmul` via temporary staging.
+  - Allocate checked destination `DeviceBuffer` before host staging in `copy_tensor_to_device_f64` so oversized zero-stride broadcast views fail closed without unbounded host staging.
+  - Fail closed with `err_overflow` when Roofline `ridge_point` overflows `f64` to infinity in `estimate_cost`.
+  - Eliminate TSan scheduler starvation in `test_concurrent_opposing_copy_between_devices` with synchronized startup, bounded contention yielding, and payload integrity checks.
+- Harden `compute.plan` (`plan/plan.v`, `plan/kernel_cache.v`, `plan/execution_plan.v`):
+  - Preserve `err_overflow` (`67109`) on `.add` broadcast and `.matmul` shape `numel` overflow in `ComputeGraph` inference.
+  - Enforce `compute.cap_elementwise` on `.fused_matmul_add` so operator fusion never bypasses device capability checks.
+  - Compute exact per-op `KernelSignature.is_broadcast` metadata so non-broadcast `[M, N]` and broadcast `[N]`/`[1, N]` fused matmul biases do not collide in `KernelCache`.
+  - Short-circuit zero-column (`n == 0`) `fused_matmul_add` epilogues in O(1), saturate `KernelCache` `use_count` at `max_u64`, and reject closed or uninitialized `resources.Budget` handles in `execute_f64_with_budget` even when `peak_workspace_bytes() == 0`.
+
 ## 0.2.0
 
 - Enable CI ThreadSanitizer (`run_tsan: true`) for concurrent test suites.

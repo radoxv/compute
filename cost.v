@@ -255,6 +255,9 @@ pub fn estimate_cost(profile DeviceCostProfile, workload WorkloadSpec) !CostEsti
 		f64(workload.flops) / f64(workload.memory_bytes)
 	}
 	ridge := profile.peak_gflops_val / profile.mem_bw_gbps
+	if !math.is_finite(ridge) {
+		return errors.new_literal(err_overflow, .invalid_input, 'roofline ridge_point f64 overflow')
+	}
 	is_mem := mem_ns >= compute_ns
 	cost := if profile.provenance_val == .measured {
 		resources.measured_cost(total_ns)

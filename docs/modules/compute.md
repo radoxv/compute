@@ -25,7 +25,7 @@ translated into this range and the caught `IError` is freed via
 | `err_device_mismatch` | `67004` | `invalid_input` | Operand or buffer resides on a different device than the target `DeviceContext` (no implicit transfer) |
 | `err_capability_missing` | `67005` | `unsupported` | Device lacks required capability bit(s) or working-set capacity |
 | `err_invalid_size` | `67006` | `invalid_input` | Zero/invalid allocation size, alignment, or transfer length mismatch |
-| `err_overflow` | `67007` | `invalid_input` | Checked byte, offset, or Roofline `u64` cost overflow |
+| `err_overflow` | `67007` | `invalid_input` | Checked byte, cumulative allocation, offset, or Roofline `u64`/`f64` cost overflow |
 | `err_limit_exceeded` | `67008` | `limit_exceeded` | `max_buffer_bytes`, `max_live_buffers`, `max_pins_per_fence`, `DeviceRegistry` cap, or `base.resources.Budget` exhausted |
 | `err_out_of_bounds` | `67009` | `invalid_input` | Out-of-bounds offset, byte span, or device index |
 | `err_buffer_in_use` | `67010` | `conflict` | Operation rejected because `DeviceBuffer` is pinned by at least one pending `Fence` |
