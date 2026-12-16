@@ -78,14 +78,16 @@ DRIFT or testing frameworks.
     `select_device()`.
 - Submodule `compute.plan` (`plan/`, `module plan`, error codes `67100..67199`):
   - `plan/plan.v`: disjoint error codes (`67100..67199`), explicit policies
-    (`OpKind`, `FusionPolicy`, `ReusePolicy`, `CacheEvictionPolicy`),
-    `OpParams`, `GraphConfig`, acyclic `ComputeGraph` with shape/dtype
-    inference, error-atomic `set_node_inputs` cycle rejection and descendant
-    re-inference, and deterministic Kahn topological sort.
+    (`OpKind`, `FusionPolicy`, `ReusePolicy`, `SchedulingPolicy`,
+    `CacheEvictionPolicy`), `OpParams`, `GraphConfig`, acyclic `ComputeGraph`
+    with shape/dtype inference, error-atomic `set_node_inputs` cycle rejection
+    and descendant re-inference, and deterministic Kahn / memory-releasing
+    topological scheduling (`schedule_nodes_into` with atomic staging on `dst`).
   - `plan/memory_planner.v`: `MemoryPlannerConfig`, `BufferAssignment`,
-    `MemoryPlan`, liveness analysis, `.no_reuse` vs `.greedy_first_fit`
-    aligned interval coloring (`memory.align_up`, `base.resources.Limit`), and
-    independent overlap verification (`verify_non_overlapping()`).
+    `MemoryPlan`, liveness analysis, `.no_reuse` vs `.greedy_first_fit` vs
+    `.greedy_best_fit` aligned interval coloring (`memory.align_up`,
+    `base.resources.Limit`), `plan_memory_with_schedule`, and independent
+    overlap verification (`verify_non_overlapping()`).
   - `plan/kernel_cache.v`: `KernelSignature` (including `op`, `dtype`, `order`,
     `fp_mode`, `nan_policy`, `fusion`, `device_kind`, `device_id`, `backend`,
     `isa_mask`, `rank`, `is_broadcast`, `simd_compiled`), canonical FNV-1a +

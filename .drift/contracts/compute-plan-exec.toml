@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "compute-plan-exec"
-intent = "Verify ExecutionPlan compilation policies, exact-numerics and FMA operator fusion for scale+add and matmul+add, non-fusion of multi-use and output intermediates, cross-device forbid_implicit vs explicit_copy transfer insertion, KernelCache hit reuse across compilations, reusable multi-run execution, workspace budget enforcement, whole-graph error atomicity under NaN/cancellation, and fail-closed non-CPU execution."
+intent = "Verify ExecutionPlan compilation policies (including opt-in SchedulingPolicy.min_peak_memory and .greedy_best_fit workspace planning with bit-exact parity), exact-numerics and FMA operator fusion for scale+add and matmul+add, non-fusion of multi-use and output intermediates, cross-device forbid_implicit vs explicit_copy transfer insertion, KernelCache hit reuse across compilations, reusable multi-run execution, workspace budget enforcement, whole-graph error atomicity under NaN/cancellation, and fail-closed non-CPU execution."
 
 [use]
 profile = "compute-api@1"
@@ -128,6 +128,30 @@ then.ok = false
 then.error_code = "67120"
 then.category = "unsupported"
 then.text_output = "cpu_exec=false|out_unchanged=true"
+
+[cases.compile-scheduling-policy-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "compile_scheduling_unset"
+when.text_arg = "primary=unset_scheduling_policy"
+then.ok = false
+then.error_code = "67101"
+then.category = "invalid_input"
+then.text_output = "validate_err=67101|compile_err=67101|cache_len=0"
+
+[cases.compile-min-peak-memory-best-fit-reduces-peak-bit-exact]
+at = ["unit"]
+writes = ["cache", "out"]
+when.operation = "exec_min_peak_best_fit"
+when.text_arg = "bfs_6_branches_fused_scale_add,elems=256,align=64"
+when.int_input = 6
+when.int_arg = 256
+then.ok = true
+then.error_code = ""
+then.int_output = 4224
+then.int_secondary = 14336
+then.bool_output = true
+then.text_output = "non_overlap=true|topo_valid=true|bit_exact=true|bf_lt_ff=true|cancel_err=67118|cancel_atomic=true"
 
 [approval]
 behavior_ref = "dr2b:e4b00d2a88ba"

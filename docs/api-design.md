@@ -16,9 +16,10 @@
      constructor-validated `DeviceCostProfile` throughput/bandwidth/provenance
      (`base.resources.CostKind`).
    - `compute.plan`: `OpKind`, `FusionPolicy`, `ReusePolicy`,
-     `CacheEvictionPolicy`, plus explicit `GraphConfig.max_nodes`,
-     `MemoryPlannerConfig.alignment` / `workspace_limit` (`base.resources.Limit`),
-     and `KernelCacheConfig.max_entries`.
+     `SchedulingPolicy`, `CacheEvictionPolicy`, plus explicit
+     `GraphConfig.max_nodes`, `MemoryPlannerConfig.alignment` /
+     `workspace_limit` (`base.resources.Limit`), and
+     `KernelCacheConfig.max_entries`.
    - Reused lower-layer policies: `tensor.DType`, `tensor.DeviceType`,
      `tensor.MemoryOrder`, `kernels.FpMode`, `kernels.NanPolicy`,
      `kernels.KernelBackend`, `memory.AliasPolicy`.

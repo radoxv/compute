@@ -20,9 +20,13 @@ waiver.
 ## Current Contract Status
 
 `.drift/config.toml` and all 5 contracts in `.drift/contracts/compute-*.toml`
-(54 cases total) are owner-approved under schema `0.3` and verified locally via
-`make drift-check` and `make drift-gate` (including contract-mutant
-discrimination) against the vendored MIT V bridge in
-`tools/drift/bridges/drift_v/` (`make bridge-provenance`). Protected upstream
-CI workflows and owner-authenticated CLI digests (`tools/drift/cli.sha256`)
-remain governed by `docs/governance.md`.
+(58 cases total) are schema `0.3`, run against the vendored MIT V bridge in
+`tools/drift/bridges/drift_v/` (`make bridge-provenance`):
+- 3 unchanged contracts (`compute-device-cost`, `compute-buffer-fence`,
+  `compute-plan-graph`) remain owner-approved and green.
+- 2 updated contracts (`compute-plan-memory-cache`, `compute-plan-exec`) have
+  all 25 cases verified locally with 0 survived contract mutants, and fail
+  `make drift-check` / `make drift-gate` solely on `DR-E601 APPROVAL_STALE`
+  pending explicit owner re-approval for `v0.2.0` (gate is not green until
+  re-approved). Protected upstream CI workflows and owner-authenticated CLI
+  digests (`tools/drift/cli.sha256`) remain governed by `docs/governance.md`.

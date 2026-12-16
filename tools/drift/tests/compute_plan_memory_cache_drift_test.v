@@ -439,6 +439,163 @@ fn run_plan_memory_cache_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			int_sec = i64(cache.stats().evictions)
 			text_out = 'a_present=${a_present}|b_evicted=${b_evicted}|c_present=${c_present}'
 		}
+		'memplan_best_fit_hetero' {
+			align := u64(ctx.when_int(case_id, 'int_arg')!)
+			mut g := plan.new_graph(plan.GraphConfig{ max_nodes: 32 })!
+			defer {
+				g.destroy()
+			}
+			w_16_128 := g.add_input(tensor.shape_2d(16, 128)!, .f64, .row_major, dev)!
+			w_128_16 := g.add_input(tensor.shape_2d(128, 16)!, .f64, .row_major, dev)!
+			w_16_48 := g.add_input(tensor.shape_2d(16, 48)!, .f64, .row_major, dev)!
+			w_48_16 := g.add_input(tensor.shape_2d(48, 16)!, .f64, .row_major, dev)!
+			mut cur := g.add_input(tensor.shape_2d(4, 16)!, .f64, .row_major, dev)!
+			for _ in 0 .. 2 {
+				h_big := g.add_binary(.matmul, cur, w_16_128, plan.OpParams{})!
+				h_med := g.add_binary(.matmul, cur, w_16_48, plan.OpParams{})!
+				b_out := g.add_binary(.matmul, g.add_unary(.relu, h_big, plan.OpParams{})!,
+					w_128_16, plan.OpParams{})!
+				m_out := g.add_binary(.matmul, g.add_unary(.relu, h_med, plan.OpParams{})!,
+					w_48_16, plan.OpParams{})!
+				cur = g.add_binary(.add, b_out, m_out, plan.OpParams{})!
+			}
+			g.mark_output(cur)!
+
+			mut mp_ff := plan.plan_memory(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_first_fit
+				workspace_limit: resources.unlimited_limit()
+			})!
+			defer {
+				mp_ff.destroy()
+			}
+			mut mp_bf := plan.plan_memory(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			})!
+			defer {
+				mp_bf.destroy()
+			}
+			mut aligned_ok := true
+			for i := 0; i < mp_bf.assignment_count(); i++ {
+				asg := mp_bf.assignment_at(i)!
+				if asg.is_workspace && asg.aligned_size > 0 && asg.offset % align != 0 {
+					aligned_ok = false
+				}
+			}
+			mut lim_code := ''
+			if _ := plan.plan_memory(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.finite_limit(mp_bf.peak_bytes() - 1)
+			})
+			{
+			} else {
+				lim_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			non_ov := mp_bf.verify_non_overlapping()
+			bf_lt_ff := mp_bf.peak_bytes() < mp_ff.peak_bytes()
+			int_out = i64(mp_bf.peak_bytes())
+			int_sec = i64(mp_ff.peak_bytes())
+			bool_out = non_ov && aligned_ok && bf_lt_ff
+			text_out = 'non_overlap=${non_ov}|aligned=${aligned_ok}|bf_lt_ff=${bf_lt_ff}|limit_err=${lim_code}'
+			unsafe { lim_code.free() }
+		}
+		'memplan_min_peak_schedule' {
+			num_b := int(ctx.when_int(case_id, 'int_input')!)
+			elems := int(ctx.when_int(case_id, 'int_arg')!)
+			align := u64(ctx.when_int(case_id, 'int_limit')!)
+			mut g := plan.new_graph(plan.GraphConfig{ max_nodes: 64 })!
+			defer {
+				g.destroy()
+			}
+			s := tensor.shape_1d(elems)!
+			x := g.add_input(s, .f64, .row_major, dev)!
+			mut br := []int{len: num_b, cap: num_b}
+			defer {
+				unsafe { br.free() }
+			}
+			for b := 0; b < num_b; b++ {
+				br[b] = g.add_unary(.scale, x, plan.OpParams{ scalar_f64: f64(b + 1) * 0.25 })!
+			}
+			for b := 0; b < num_b; b++ {
+				br[b] = g.add_unary(.relu, br[b], plan.OpParams{})!
+			}
+			for b := 0; b < num_b; b++ {
+				br[b] = g.add_unary(.scale, br[b], plan.OpParams{ scalar_f64: 0.5 })!
+			}
+			mut sums := []int{len: num_b, cap: num_b}
+			defer {
+				unsafe { sums.free() }
+			}
+			for b := 0; b < num_b; b++ {
+				sums[b] = g.add_unary(.sum, br[b], plan.OpParams{})!
+			}
+			mut acc := sums[0]
+			for b := 1; b < num_b; b++ {
+				acc = g.add_binary(.add, acc, sums[b], plan.OpParams{})!
+			}
+			g.mark_output(acc)!
+
+			ord := plan.topological_order_with_policy(&g, .min_peak_memory)!
+			defer {
+				unsafe { ord.free() }
+			}
+			mut pos := []int{len: g.node_count(), cap: g.node_count(), init: -1}
+			defer {
+				unsafe { pos.free() }
+			}
+			for idx, nid in ord {
+				pos[nid] = idx
+			}
+			mut topo_valid := ord.len == g.node_count()
+			for i := 0; i < g.node_count(); i++ {
+				info := g.node_info(i)!
+				if info.input_count >= 1 && pos[info.in0] >= pos[i] {
+					topo_valid = false
+				}
+				if info.input_count >= 2 && pos[info.in1] >= pos[i] {
+					topo_valid = false
+				}
+			}
+
+			mut mp_def := plan.plan_memory(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_first_fit
+				workspace_limit: resources.unlimited_limit()
+			})!
+			defer {
+				mp_def.destroy()
+			}
+			mut mp_mpm := plan.plan_memory_with_schedule(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}, .min_peak_memory)!
+			defer {
+				mp_mpm.destroy()
+			}
+			mut unset_code := ''
+			if _ := plan.plan_memory_with_schedule(&g, plan.MemoryPlannerConfig{
+				alignment:       align
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}, .unset)
+			{
+			} else {
+				unset_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			non_ov := mp_mpm.verify_non_overlapping()
+			mpm_lt_def := mp_mpm.peak_bytes() < mp_def.peak_bytes()
+			int_out = i64(mp_mpm.peak_bytes())
+			int_sec = i64(mp_def.peak_bytes())
+			bool_out = non_ov && topo_valid && mpm_lt_def
+			text_out = 'non_overlap=${non_ov}|topo_valid=${topo_valid}|mpm_lt_default=${mpm_lt_def}|unset_err=${unset_code}'
+			unsafe { unset_code.free() }
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -502,6 +659,8 @@ fn test_compute_plan_memory_cache_contract() ! {
 		'kernel-cache-precision-order-backend-and-fusion-isolation',
 		'kernel-cache-reject-full-atomic',
 		'kernel-cache-lru-eviction-order',
+		'memory-planner-best-fit-reduces-heterogeneous-peak',
+		'memory-planner-schedule-min-peak-memory-and-unset-rejected',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'compute-plan-memory-cache'
