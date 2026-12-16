@@ -154,7 +154,7 @@ then.bool_output = true
 then.text_output = "non_overlap=true|topo_valid=true|bit_exact=true|bf_lt_ff=true|cancel_err=67118|cancel_atomic=true"
 
 [approval]
-behavior_ref = "dr2b:e4b00d2a88ba"
+behavior_ref = "dr2b:5c57fb8dd537"
 assurance_ref = "dr2a:1a65acee89a2"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T09:29:16Z
+at = 2026-12-16T15:06:37Z
