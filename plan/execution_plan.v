@@ -266,6 +266,7 @@ fn build_workload_for_node(wnodes []GraphNode, placed_dev []tensor.Device, u Gra
 			mnk := checked_mul_u64(mn, k)!
 			flops = checked_mul_u64(2, mnk)!
 			if u.op == .fused_matmul_add {
+				req_caps |= compute.cap_elementwise
 				flops = checked_add_u64(flops, mn)!
 			}
 		}
@@ -302,20 +303,18 @@ fn build_workload_for_node(wnodes []GraphNode, placed_dev []tensor.Device, u Gra
 }
 
 fn is_step_broadcast(wnodes []GraphNode, u GraphNode) bool {
-	if u.input_count < 2 || u.in0 < 0 || u.in1 < 0 {
-		return false
-	}
-	s0 := wnodes[u.in0].shape
-	s1 := wnodes[u.in1].shape
-	if !s0.equals(u.shape) || !s1.equals(u.shape) {
-		return true
-	}
-	if u.input_count >= 3 && u.in2 >= 0 {
-		if !wnodes[u.in2].shape.equals(u.shape) {
-			return true
+	return match u.op {
+		.add {
+			u.input_count >= 2 && u.in0 >= 0 && u.in1 >= 0
+				&& (!wnodes[u.in0].shape.equals(u.shape) || !wnodes[u.in1].shape.equals(u.shape))
+		}
+		.fused_matmul_add {
+			u.input_count >= 3 && u.in2 >= 0 && !wnodes[u.in2].shape.equals(u.shape)
+		}
+		else {
+			false
 		}
 	}
-	return false
 }
 
 // compile compiles graph against candidate profiles, populating cache and returning a reusable ExecutionPlan.
@@ -1095,6 +1094,9 @@ fn exec_fused_matmul_add_f64(mut dst tensor.TensorMutView[f64], a tensor.TensorV
 	}
 	m := dst.shape().dim(0) or { return translate_exec_err(err) }
 	n := dst.shape().dim(1) or { return translate_exec_err(err) }
+	if m == 0 || n == 0 {
+		return
+	}
 	b_rk := bias.rank()
 	b_rows := if b_rk == 2 {
 		bias.shape().dim(0) or { return translate_exec_err(err) }
@@ -1182,6 +1184,10 @@ fn execute_f64_core(p &ExecutionPlan, ctx &bctx.Context, inputs []tensor.TensorV
 				return errors.new_literal(err_overlap_denied, .conflict, 'output view overlaps input view')
 			}
 		}
+	}
+
+	if use_budget && budget.is_closed() {
+		return errors.new_literal(err_execution_failed, .unavailable, 'workspace budget is uninitialized or closed')
 	}
 
 	peak := p.peak_workspace_bytes()

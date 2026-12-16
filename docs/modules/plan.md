@@ -25,12 +25,12 @@ translated into this range and freed via `base.errors.destroy_error(err)`:
 | `err_dtype_mismatch` | `67106` | `invalid_input` | Incompatible input dtypes for op or unsupported dtype for execution |
 | `err_device_mismatch` | `67107` | `invalid_input` | Cross-device edge rejected under `compute.TransferPolicy.forbid_implicit` or runtime device mismatch |
 | `err_limit_exceeded` | `67108` | `limit_exceeded` | `max_nodes`, finite `workspace_limit`, `KernelCache` capacity under `.reject_full`, or execution `Budget` exceeded |
-| `err_overflow` | `67109` | `invalid_input` | Checked byte size, aligned offset, or FLOP count `u64` overflow |
+| `err_overflow` | `67109` | `invalid_input` | Checked shape `numel`, byte size, aligned offset, or FLOP count overflow |
 | `err_empty_graph` | `67110` | `invalid_input` | Graph has zero nodes or zero marked outputs when compiling or planning memory |
 | `err_invalid_alignment` | `67111` | `invalid_input` | Non-power-of-two, `< 8`, or `> memory.max_alignment` workspace alignment |
 | `err_capability_missing` | `67112` | `unsupported` | No candidate device satisfies required capabilities or working-set capacity |
 | `err_invalid_key` | `67113` | `invalid_input` | Invalid or `.unset` field in `KernelSignature` |
-| `err_execution_failed` | `67114` | `unavailable` | Runtime execution failure from underlying `tensor`/`compute` operation |
+| `err_execution_failed` | `67114` | `unavailable` | Runtime execution failure from underlying `tensor`/`compute` operation or closed/uninitialized execution `Budget` |
 | `err_nan_or_inf` | `67115` | `invalid_input` | Non-finite scalar parameter or non-finite value under `kernels.NanPolicy.reject` |
 | `err_invalid_input` | `67116` | `invalid_input` | Runtime input/output slice count mismatch |
 | `err_overlap_denied` | `67117` | `conflict` | Overlapping caller output views or output aliasing input view |

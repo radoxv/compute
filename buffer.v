@@ -417,6 +417,10 @@ pub fn (mut d DeviceContext) allocate_aligned(bytes u64, align u64) !DeviceBuffe
 		d.core.mtx.unlock()
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'max_live_buffers exceeded')
 	}
+	if d.core.allocated_bytes > max_u64 - bytes {
+		d.core.mtx.unlock()
+		return errors.new_literal(err_overflow, .invalid_input, 'total allocated_bytes u64 overflow')
+	}
 	is_custom := d.core.is_custom
 	vtable := d.core.vtable
 	has_budget := d.core.has_budget
@@ -460,7 +464,9 @@ pub fn (mut d DeviceContext) allocate_aligned(bytes u64, align u64) !DeviceBuffe
 			|| ffi_handle.align_bytes < align
 			|| ffi_handle.device_type != expected_dl.device_type
 			|| ffi_handle.device_id != expected_dl.device_id {
-			vtable.free_fn(vtable.user_data, ffi_handle)
+			if ffi_handle.raw != unsafe { nil } {
+				vtable.free_fn(vtable.user_data, ffi_handle)
+			}
 			return errors.new_literal(err_provider_failed, .unavailable, 'backend alloc_fn returned invalid buffer handle')
 		}
 	} else {
@@ -953,6 +959,9 @@ pub fn (mut d DeviceContext) run_unary_f64(ctx &bctx.Context, op DirectOp, mut o
 	if opts.alias_policy == .forbid_overlap && voidptr(out.core) == voidptr(src.core) {
 		return errors.new_literal(err_overlap_denied, .conflict, 'output aliases input under forbid_overlap')
 	}
+	if op == .scale && opts.nan_policy == .reject && !math.is_finite(opts.scalar_f64) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scalar_f64 under reject policy')
+	}
 	if is_custom {
 		return run_unary_custom_f64(mut d, vtable, op, mut out, src, opts)
 	}
@@ -1106,8 +1115,31 @@ fn run_binary_cpu_f64(op DirectOp, mut out DeviceBuffer, a &DeviceBuffer, b &Dev
 			tmp.destroy()
 		}
 		.matmul {
-			tensor.matmul_into_f64(mut out_v, a_v, b_v, opts.fp_mode, opts.nan_policy) or {
-				return translate_tensor_error(err)
+			if voidptr(out.core) == voidptr(a.core) || voidptr(out.core) == voidptr(b.core) {
+				mut tmp := tensor.zeros[f64](out_v.shape(), out.core.order) or {
+					return translate_tensor_error(err)
+				}
+				mut tmp_mv := tmp.as_mut_view() or {
+					tmp.destroy()
+					return translate_tensor_error(err)
+				}
+				tensor.matmul_into_f64(mut tmp_mv, a_v, b_v, opts.fp_mode, opts.nan_policy) or {
+					tmp.destroy()
+					return translate_tensor_error(err)
+				}
+				tmp_v := tmp.as_view() or {
+					tmp.destroy()
+					return translate_tensor_error(err)
+				}
+				tmp_v.copy_into(mut out_v, .forbid_overlap) or {
+					tmp.destroy()
+					return translate_tensor_error(err)
+				}
+				tmp.destroy()
+			} else {
+				tensor.matmul_into_f64(mut out_v, a_v, b_v, opts.fp_mode, opts.nan_policy) or {
+					return translate_tensor_error(err)
+				}
 			}
 		}
 		.dot {
@@ -1163,6 +1195,9 @@ pub fn (mut d DeviceContext) run_binary_f64(ctx &bctx.Context, op DirectOp, mut 
 	if opts.alias_policy == .forbid_overlap
 		&& (voidptr(out.core) == voidptr(a.core) || voidptr(out.core) == voidptr(b.core)) {
 		return errors.new_literal(err_overlap_denied, .conflict, 'output aliases input under forbid_overlap')
+	}
+	if op == .axpy && opts.nan_policy == .reject && !math.is_finite(opts.scalar_f64) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite scalar_f64 under reject policy')
 	}
 	if is_custom {
 		return run_binary_custom_f64(mut d, vtable, op, mut out, a, b, opts)
@@ -1486,11 +1521,15 @@ pub fn copy_tensor_to_device_f64(mut dev DeviceContext, src tensor.TensorView[f6
 	if order == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset memory order')
 	}
-	packed := pack_tensor_view_f64(src, order)!
+	// Enforce checked byte-size, device ceiling, and budget limits before staging host packing.
+	mut buf := dev.allocate_tensor(src.shape(), .f64, order)!
+	packed := pack_tensor_view_f64(src, order) or {
+		buf.destroy()
+		return err
+	}
 	defer {
 		unsafe { packed.free() }
 	}
-	mut buf := dev.allocate_tensor(src.shape(), .f64, order)!
 	pins := acquire_transient_pins(buf.core, unsafe { nil }, unsafe { nil }) or {
 		buf.destroy()
 		return err

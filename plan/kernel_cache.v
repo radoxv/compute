@@ -218,12 +218,14 @@ pub fn (mut c KernelCache) get(sig KernelSignature) ?KernelEntry {
 			c.hits++
 			c.tick++
 			c.slots[i].last_use = c.tick
+			cur_use := c.slots[i].entry.use_count
+			next_use := if cur_use == max_u64 { max_u64 } else { cur_use + 1 }
 			c.slots[i].entry = KernelEntry{
 				signature:    c.slots[i].entry.signature
 				content_hash: c.slots[i].entry.content_hash
 				backend:      c.slots[i].entry.backend
 				compiled_tag: c.slots[i].entry.compiled_tag
-				use_count:    c.slots[i].entry.use_count + 1
+				use_count:    next_use
 			}
 			return c.slots[i].entry
 		}
@@ -314,12 +316,14 @@ pub fn (mut c KernelCache) get_or_insert(sig KernelSignature) !KernelEntry {
 			c.hits++
 			c.tick++
 			c.slots[i].last_use = c.tick
+			cur_use := c.slots[i].entry.use_count
+			next_use := if cur_use == max_u64 { max_u64 } else { cur_use + 1 }
 			c.slots[i].entry = KernelEntry{
 				signature:    c.slots[i].entry.signature
 				content_hash: c.slots[i].entry.content_hash
 				backend:      c.slots[i].entry.backend
 				compiled_tag: c.slots[i].entry.compiled_tag
-				use_count:    c.slots[i].entry.use_count + 1
+				use_count:    next_use
 			}
 			return c.slots[i].entry
 		}

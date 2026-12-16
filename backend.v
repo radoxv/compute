@@ -137,6 +137,9 @@ pub fn (v BackendVTable) validate(desc DeviceDescriptor) ! {
 		&& (v.fence_poll_fn == unsafe { nil } || v.fence_destroy_fn == unsafe { nil }) {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'missing backend fence callbacks for cap_async_fence')
 	}
+	if v.fence_poll_fn != unsafe { nil } && v.fence_destroy_fn == unsafe { nil } {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'backend fence_poll_fn requires fence_destroy_fn')
+	}
 }
 
 // direct_op_to_abi maps a validated DirectOp to its stable COMPUTE_OP_* wire code.

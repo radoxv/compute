@@ -284,7 +284,11 @@ fn infer_node_from_slices(nodes []GraphNode, id int, op OpKind, in0 int, in1 int
 				return errors.new_literal(err_dtype_mismatch, .invalid_input, 'add requires matching input dtypes')
 			}
 			out_shape = a.shape.broadcast(b.shape) or {
+				code := errors.code_of(err)
 				errors.destroy_error(err)
+				if code == tensor.err_overflow {
+					return errors.new_literal(err_overflow, .invalid_input, 'add broadcast shape numel overflow')
+				}
 				return errors.new_literal(err_shape_mismatch, .invalid_input, 'incompatible shapes for add broadcast')
 			}
 		}
@@ -327,7 +331,11 @@ fn infer_node_from_slices(nodes []GraphNode, id int, op OpKind, in0 int, in1 int
 				return errors.new_literal(err_shape_mismatch, .invalid_input, 'matmul inner dimension mismatch')
 			}
 			out_shape = tensor.shape_2d(m, n) or {
+				code := errors.code_of(err)
 				errors.destroy_error(err)
+				if code == tensor.err_overflow {
+					return errors.new_literal(err_overflow, .invalid_input, 'matmul output shape numel overflow')
+				}
 				return errors.new_literal(err_shape_mismatch, .invalid_input, 'invalid matmul output shape')
 			}
 		}

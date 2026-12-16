@@ -11,11 +11,14 @@
  *   - Returning 0 with *out_fence == NULL from launch_fn signals synchronous completion.
  *   - Returning 0 with *out_fence != NULL keeps all input/output buffers pinned until
  *     fence_poll_fn reports COMPUTE_FENCE_SIGNALED/FAILED or fence_destroy_fn quiesces.
+ *   - Backends without cap_async_fence (or with fence_destroy_fn == NULL) MUST set
+ *     *out_fence = NULL on every launch_fn return.
  *   - fence_destroy_fn MUST synchronously quiesce any pending work before returning,
  *     guaranteeing the backend no longer accesses any pinned buffer memory.
- *   - free_fn and fence_destroy_fn are infallible teardown consumers invoked at most once.
- *   - H2D and D2D transfer_fn implementations MUST leave the destination buffer unmodified
- *     when returning a non-zero status code to preserve error atomicity.
+ *   - free_fn and fence_destroy_fn are infallible teardown consumers invoked at most once;
+ *     free_fn is never invoked for a handle with raw == NULL.
+ *   - H2D and D2D transfer_fn implementations (and launch_fn on non-zero return) MUST leave
+ *     destination buffers unmodified on error to preserve error atomicity.
  */
 #ifndef RADOXV_COMPUTE_BACKEND_ABI_H
 #define RADOXV_COMPUTE_BACKEND_ABI_H

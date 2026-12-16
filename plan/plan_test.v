@@ -2237,3 +2237,431 @@ fn test_interleaved_inputs_consistency_and_scheduling_edge_cases() ! {
 		assert !ep_x.is_cpu_executable()
 	}
 }
+
+fn test_hardening_graph_shape_overflow_zero_peak_closed_budget_and_empty_tensors() ! {
+	dev := tensor.cpu_device()
+	desc := compute.host_cpu_descriptor()
+	cpu_prof := compute.new_cost_profile(desc, 20.0, 40.0, 40.0, 200, 0, .estimated)!
+	ctx := bctx.background()
+	mut cache := new_kernel_cache(KernelCacheConfig{ max_entries: 32, eviction: .lru })!
+	defer {
+		cache.destroy()
+	}
+
+	// 1. Broadcast add and matmul numel overflow must fail closed with err_overflow (67109), not err_shape_mismatch.
+	{
+		mut g := new_graph(GraphConfig{ max_nodes: 8 })!
+		defer {
+			g.destroy()
+		}
+		big_dim := i64(1) << 32
+		a := g.add_input(tensor.shape_2d(big_dim, 1)!, .f64, .row_major, dev)!
+		b := g.add_input(tensor.shape_2d(1, big_dim)!, .f64, .row_major, dev)!
+		if _ := g.add_binary(.add, a, b, OpParams{}) {
+			assert false
+		} else {
+			check_err_code(err, err_overflow)
+		}
+		if _ := g.add_binary(.matmul, a, b, OpParams{}) {
+			assert false
+		} else {
+			check_err_code(err, err_overflow)
+		}
+		assert g.node_count() == 2
+	}
+
+	// 2. execute_f64_with_budget on peak==0 plan must fail closed on uninitialized and closed budgets without mutating outputs.
+	{
+		s4 := tensor.shape_1d(4)!
+		mut gp := new_graph(GraphConfig{ max_nodes: 4 })!
+		defer {
+			gp.destroy()
+		}
+		pin := gp.add_input(s4, .f64, .row_major, dev)!
+		gp.mark_output(pin)!
+		mut ep := compile_for_device(&gp, cpu_prof, CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .preserve_numerics
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+		}, mut cache)!
+		defer {
+			ep.destroy()
+		}
+		assert ep.peak_workspace_bytes() == 0
+
+		mut tin := tensor.full[f64](s4, 9.0, .row_major)!
+		defer {
+			tin.destroy()
+		}
+		mut tout := tensor.full[f64](s4, 42.0, .row_major)!
+		defer {
+			tout.destroy()
+		}
+		mut ins := [tin.as_view()!]
+		defer {
+			unsafe { ins.free() }
+		}
+		mut outs := [tout.as_mut_view()!]
+		defer {
+			unsafe { outs.free() }
+		}
+
+		mut uninit_b := resources.Budget{}
+		if _ := ep.execute_f64_with_budget(&ctx, ins, mut outs, mut uninit_b) {
+			assert false
+		} else {
+			check_err_code(err, err_execution_failed)
+		}
+		for i := i64(0); i < 4; i++ {
+			assert tout.at_1d(i)! == 42.0
+		}
+
+		mut closed_b := resources.new_budget(resources.BudgetOptions{
+			limits:            resources.Limits{
+				soft: resources.finite_limit(1024)
+				hard: resources.finite_limit(1024)
+			}
+			max_active_leases: 4
+		})!
+		defer {
+			closed_b.destroy()
+		}
+		closed_b.close()
+		if _ := ep.execute_f64_with_budget(&ctx, ins, mut outs, mut closed_b) {
+			assert false
+		} else {
+			check_err_code(err, err_execution_failed)
+		}
+		for i := i64(0); i < 4; i++ {
+			assert tout.at_1d(i)! == 42.0
+		}
+	}
+
+	// 3. Zero-element tensors across relu, scale, add, sum, dot, and fused matmul+add execute cleanly with 0 leaks.
+	{
+		mut gz := new_graph(GraphConfig{ max_nodes: 16 })!
+		defer {
+			gz.destroy()
+		}
+		s0 := tensor.shape_1d(0)!
+		s03 := tensor.shape_2d(0, 3)!
+		s32 := tensor.shape_2d(3, 2)!
+		s2 := tensor.shape_1d(2)!
+		x := gz.add_input(s0, .f64, .row_major, dev)!
+		a := gz.add_input(s03, .f64, .row_major, dev)!
+		b := gz.add_input(s32, .f64, .row_major, dev)!
+		bias := gz.add_input(s2, .f64, .row_major, dev)!
+		r := gz.add_unary(.relu, x, OpParams{})!
+		sc := gz.add_unary(.scale, r, OpParams{ scalar_f64: 2.0 })!
+		ad := gz.add_binary(.add, sc, x, OpParams{})!
+		sm := gz.add_unary(.sum, ad, OpParams{})!
+		dt := gz.add_binary(.dot, x, ad, OpParams{})!
+		mm := gz.add_binary(.matmul, a, b, OpParams{})!
+		fma := gz.add_binary(.add, mm, bias, OpParams{})!
+		gz.mark_output(ad)!
+		gz.mark_output(sm)!
+		gz.mark_output(dt)!
+		gz.mark_output(fma)!
+
+		mut epz := compile_for_device(&gz, cpu_prof, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .forbid_implicit
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut cache)!
+		defer {
+			epz.destroy()
+		}
+		assert epz.memory_plan_non_overlapping()
+		assert epz.fused_op_count() == 2
+
+		mut tx := tensor.zeros[f64](s0, .row_major)!
+		defer {
+			tx.destroy()
+		}
+		mut ta := tensor.zeros[f64](s03, .row_major)!
+		defer {
+			ta.destroy()
+		}
+		mut tb := tensor.full[f64](s32, 1.0, .row_major)!
+		defer {
+			tb.destroy()
+		}
+		mut tbias := tensor.full[f64](s2, 3.0, .row_major)!
+		defer {
+			tbias.destroy()
+		}
+		mut o_ad := tensor.zeros[f64](s0, .row_major)!
+		defer {
+			o_ad.destroy()
+		}
+		mut o_sm := tensor.full[f64](tensor.scalar_shape(), 99.0, .row_major)!
+		defer {
+			o_sm.destroy()
+		}
+		mut o_dt := tensor.full[f64](tensor.scalar_shape(), 99.0, .row_major)!
+		defer {
+			o_dt.destroy()
+		}
+		mut o_fma := tensor.zeros[f64](tensor.shape_2d(0, 2)!, .row_major)!
+		defer {
+			o_fma.destroy()
+		}
+		mut ins := [tx.as_view()!, ta.as_view()!, tb.as_view()!, tbias.as_view()!]
+		defer {
+			unsafe { ins.free() }
+		}
+		mut outs := [o_ad.as_mut_view()!, o_sm.as_mut_view()!, o_dt.as_mut_view()!,
+			o_fma.as_mut_view()!]
+		defer {
+			unsafe { outs.free() }
+		}
+		_ = epz.execute_f64(&ctx, ins, mut outs)!
+		assert o_sm.at([]int{})! == 0.0
+		assert o_dt.at([]int{})! == 0.0
+
+		// 4. Destroyed handles fail closed with err_uninitialized.
+		epz.destroy()
+		assert !epz.is_valid()
+		if _ := epz.execute_f64(&ctx, ins, mut outs) {
+			assert false
+		} else {
+			check_err_code(err, err_uninitialized)
+		}
+		mut mp := plan_memory(&gz, MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.unlimited_limit()
+		})!
+		mp.destroy()
+		assert !mp.is_valid() && !mp.verify_non_overlapping()
+		if _ := mp.assignment_at(0) {
+			assert false
+		} else {
+			check_err_code(err, err_uninitialized)
+		}
+		mut kc := new_kernel_cache(KernelCacheConfig{ max_entries: 4, eviction: .lru })!
+		kc.destroy()
+		assert !kc.is_valid()
+		if _ := kc.get_or_insert(KernelSignature{
+			op:          .relu
+			dtype:       .f64
+			order:       .row_major
+			fp_mode:     .strict
+			nan_policy:  .reject
+			fusion:      .none
+			device_kind: .cpu
+			device_id:   0
+			backend:     .scalar
+			rank:        1
+		}) {
+			assert false
+		} else {
+			check_err_code(err, err_uninitialized)
+		}
+	}
+
+	// 5. Fusion must NOT bypass missing cap_elementwise on a cap_f64|cap_matmul-only device.
+	{
+		mm_only_dev := tensor.Device{
+			kind: .cuda
+			id:   0
+		}
+		mm_only_desc := compute.new_device_descriptor(mm_only_dev, compute.cap_f64 | compute.cap_matmul,
+			0, 1 << 30, 64)!
+		mm_only_prof := compute.new_cost_profile(mm_only_desc, 1000.0, 500.0, 16.0, 100, 100,
+			.estimated)!
+		mut gm := new_graph(GraphConfig{ max_nodes: 8 })!
+		defer {
+			gm.destroy()
+		}
+		a := gm.add_input(tensor.shape_2d(2, 3)!, .f64, .row_major, mm_only_dev)!
+		b := gm.add_input(tensor.shape_2d(3, 4)!, .f64, .row_major, mm_only_dev)!
+		bias := gm.add_input(tensor.shape_1d(4)!, .f64, .row_major, mm_only_dev)!
+		mm := gm.add_binary(.matmul, a, b, OpParams{})!
+		ad := gm.add_binary(.add, mm, bias, OpParams{})!
+		gm.mark_output(ad)!
+		policies := [FusionPolicy.none, .preserve_numerics, .allow_fma_contraction]!
+		for fp in policies {
+			if _ := compile_for_device(&gm, mm_only_prof, CompileConfig{
+				fp_mode:         .strict
+				nan_policy:      .reject
+				fusion_policy:   fp
+				transfer_policy: .forbid_implicit
+				selection:       compute.SelectionOptions{ policy: .min_total_cost }
+				memory_config:   MemoryPlannerConfig{
+					alignment:       64
+					reuse_policy:    .greedy_best_fit
+					workspace_limit: resources.unlimited_limit()
+				}
+			}, mut cache)
+			{
+				assert false
+			} else {
+				check_err_code(err, err_capability_missing)
+			}
+		}
+	}
+
+	// 6. KernelSignature broadcast metadata distinguishes full [M,N] vs broadcast [N] fused_matmul_add bias.
+	{
+		mut g_full := new_graph(GraphConfig{ max_nodes: 8 })!
+		defer {
+			g_full.destroy()
+		}
+		af := g_full.add_input(tensor.shape_2d(2, 3)!, .f64, .row_major, dev)!
+		bf := g_full.add_input(tensor.shape_2d(3, 4)!, .f64, .row_major, dev)!
+		cf := g_full.add_input(tensor.shape_2d(2, 4)!, .f64, .row_major, dev)!
+		mmf := g_full.add_binary(.matmul, af, bf, OpParams{})!
+		adf := g_full.add_binary(.add, mmf, cf, OpParams{})!
+		g_full.mark_output(adf)!
+
+		mut g_bcast := new_graph(GraphConfig{ max_nodes: 8 })!
+		defer {
+			g_bcast.destroy()
+		}
+		ab := g_bcast.add_input(tensor.shape_2d(2, 3)!, .f64, .row_major, dev)!
+		bb := g_bcast.add_input(tensor.shape_2d(3, 4)!, .f64, .row_major, dev)!
+		cb := g_bcast.add_input(tensor.shape_1d(4)!, .f64, .row_major, dev)!
+		mmb := g_bcast.add_binary(.matmul, ab, bb, OpParams{})!
+		adb := g_bcast.add_binary(.add, mmb, cb, OpParams{})!
+		g_bcast.mark_output(adb)!
+
+		mut iso_cache := new_kernel_cache(KernelCacheConfig{ max_entries: 8, eviction: .lru })!
+		defer {
+			iso_cache.destroy()
+		}
+		cfg := CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .preserve_numerics
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+		}
+		mut ep_f := compile_for_device(&g_full, cpu_prof, cfg, mut iso_cache)!
+		defer {
+			ep_f.destroy()
+		}
+		mut ep_b := compile_for_device(&g_bcast, cpu_prof, cfg, mut iso_cache)!
+		defer {
+			ep_b.destroy()
+		}
+		assert ep_f.step_at(0)!.kernel_hash != ep_b.step_at(0)!.kernel_hash
+		assert iso_cache.len() == 2 && iso_cache.stats().hits == 0
+	}
+
+	// 7. KernelCache use_count saturates at max_u64 instead of wrapping to 0.
+	{
+		mut sat_cache := new_kernel_cache(KernelCacheConfig{ max_entries: 4, eviction: .lru })!
+		defer {
+			sat_cache.destroy()
+		}
+		sig := KernelSignature{
+			op:          .relu
+			dtype:       .f64
+			order:       .row_major
+			fp_mode:     .strict
+			nan_policy:  .reject
+			fusion:      .none
+			device_kind: .cpu
+			device_id:   0
+			backend:     .scalar
+			rank:        1
+		}
+		h := sig.content_hash()!
+		sat_cache.put(KernelEntry{
+			signature:    sig
+			content_hash: h
+			backend:      .scalar
+			compiled_tag: 1
+			use_count:    max_u64
+		})!
+		e1 := sat_cache.get(sig) or { return error('missing entry') }
+		assert e1.use_count == max_u64
+		e2 := sat_cache.get_or_insert(sig)!
+		assert e2.use_count == max_u64
+	}
+
+	// 8. Zero-column fused_matmul_add ([2^50, 0] @ [0, 0] + [0]) returns in O(1) with peak_workspace_bytes() == 0.
+	{
+		mut g0 := new_graph(GraphConfig{ max_nodes: 8 })!
+		defer {
+			g0.destroy()
+		}
+		huge_rows := i64(1) << 50
+		s_a := tensor.shape_2d(huge_rows, 0)!
+		s_b := tensor.shape_2d(0, 0)!
+		s_bias := tensor.shape_1d(0)!
+		a0 := g0.add_input(s_a, .f64, .row_major, dev)!
+		b0 := g0.add_input(s_b, .f64, .row_major, dev)!
+		bias0 := g0.add_input(s_bias, .f64, .row_major, dev)!
+		mm0 := g0.add_binary(.matmul, a0, b0, OpParams{})!
+		ad0 := g0.add_binary(.add, mm0, bias0, OpParams{})!
+		g0.mark_output(ad0)!
+		mut ep0 := compile_for_device(&g0, cpu_prof, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .forbid_implicit
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.finite_limit(0)
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut cache)!
+		defer {
+			ep0.destroy()
+		}
+		assert ep0.fused_op_count() == 1
+		assert ep0.peak_workspace_bytes() == 0
+		assert ep0.memory_plan_non_overlapping()
+
+		mut ta0 := tensor.zeros[f64](s_a, .row_major)!
+		defer {
+			ta0.destroy()
+		}
+		mut tb0 := tensor.zeros[f64](s_b, .row_major)!
+		defer {
+			tb0.destroy()
+		}
+		mut tbias0 := tensor.zeros[f64](s_bias, .row_major)!
+		defer {
+			tbias0.destroy()
+		}
+		mut tout0 := tensor.zeros[f64](s_a, .row_major)!
+		defer {
+			tout0.destroy()
+		}
+		mut ins0 := [ta0.as_view()!, tb0.as_view()!, tbias0.as_view()!]
+		defer {
+			unsafe { ins0.free() }
+		}
+		mut outs0 := [tout0.as_mut_view()!]
+		defer {
+			unsafe { outs0.free() }
+		}
+		rep0 := ep0.execute_f64(&ctx, ins0, mut outs0)!
+		assert rep0.steps_executed == 1 && rep0.workspace_peak_bytes == 0
+	}
+}
