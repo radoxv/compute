@@ -1019,3 +1019,1221 @@ fn test_all_ops_col_major_mixed_sizes_and_multi_output_atomicity() ! {
 	assert tob.at_1d(0)! == 77.0 && tob.at_1d(3)! == 77.0
 	assert tod.at([]int{})! == 88.0
 }
+
+fn test_memory_planner_best_fit_holes_ties_coalescing_and_limits() ! {
+	bf_cfg := MemoryPlannerConfig{
+		alignment:       64
+		reuse_policy:    .greedy_best_fit
+		workspace_limit: resources.unlimited_limit()
+	}
+
+	// 1. Two strictly separated equal 1024B holes [0, 1024) and [2048, 3072) at step [4, 4]:
+	//    Placement order (size desc, life desc, first asc, id asc):
+	//      n0 (1024, [0,3], life=3) -> [0, 1024)     (dead at 4 -> Hole 1 = 1024B)
+	//      n1 (1024, [2,5], life=3) -> [1024, 2048)  (live at 4 -> Wall 1)
+	//      n2 (1024, [1,3], life=2) -> [2048, 3072)  (dead at 4 -> Hole 2 = 1024B)
+	//      n3 (1024, [2,4], life=2) -> [3072, 4096)  (live at 4 -> Wall 2)
+	//      n4 (512,  [4,4]) -> tie between 1024B@0 and 1024B@2048 -> lowest-offset tie-break picks 0!
+	mut ivs_strict_tie := [
+		BufferAssignment{
+			node_id:      0
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   0
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      1
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   2
+			last_step:    5
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      2
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   1
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      3
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   2
+			last_step:    4
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      4
+			size_bytes:   512
+			aligned_size: 512
+			first_step:   4
+			last_step:    4
+			is_workspace: true
+		},
+	]
+	defer {
+		unsafe { ivs_strict_tie.free() }
+	}
+	pst, _ := assign_workspace_offsets(mut ivs_strict_tie, bf_cfg)!
+	assert pst == 4096
+	assert ivs_strict_tie[0].offset == 0
+	assert ivs_strict_tie[1].offset == 1024
+	assert ivs_strict_tie[2].offset == 2048
+	assert ivs_strict_tie[3].offset == 3072
+	assert ivs_strict_tie[4].offset == 0
+
+	// 2. Two strictly separated unequal holes [0, 1024) (1024B) and [2048, 2560) (512B) at step [4, 4]:
+	//    .greedy_best_fit MUST pick Hole 2 at offset 2048 (512B < 1024B), not Hole 1 at 0!
+	mut ivs_strict_bf := [
+		BufferAssignment{
+			node_id:      0
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   0
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      1
+			size_bytes:   1024
+			aligned_size: 1024
+			first_step:   2
+			last_step:    5
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      2
+			size_bytes:   512
+			aligned_size: 512
+			first_step:   1
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      3
+			size_bytes:   512
+			aligned_size: 512
+			first_step:   2
+			last_step:    4
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      4
+			size_bytes:   256
+			aligned_size: 256
+			first_step:   4
+			last_step:    4
+			is_workspace: true
+		},
+	]
+	defer {
+		unsafe { ivs_strict_bf.free() }
+	}
+	psbf, _ := assign_workspace_offsets(mut ivs_strict_bf, bf_cfg)!
+	assert psbf == 3072
+	assert ivs_strict_bf[0].offset == 0
+	assert ivs_strict_bf[1].offset == 1024
+	assert ivs_strict_bf[2].offset == 2048
+	assert ivs_strict_bf[3].offset == 2560
+	assert ivs_strict_bf[4].offset == 2048
+
+	// 3. Adjacent & nested occupied spans coalescing:
+	//   n0 (512, [0,1]) -> [0,512), n1 (512, [0,1]) -> [512,1024), n2 (256, [2,3]) -> [0,256),
+	//   n3 (256, [2,3]) -> [256,512), n4 (128, [1,2]) overlaps ALL FOUR:
+	//   occupied spans for n4 = [0,512), [512,1024), [0,256), [256,512) -> coalesce into [0,1024)!
+	//   n4 MUST land at 1024 (no false gap between 256/512/1024!).
+	mut ivs_coal := [
+		BufferAssignment{
+			node_id:      0
+			size_bytes:   512
+			aligned_size: 512
+			first_step:   0
+			last_step:    1
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      1
+			size_bytes:   512
+			aligned_size: 512
+			first_step:   0
+			last_step:    1
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      2
+			size_bytes:   256
+			aligned_size: 256
+			first_step:   2
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      3
+			size_bytes:   256
+			aligned_size: 256
+			first_step:   2
+			last_step:    3
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      4
+			size_bytes:   128
+			aligned_size: 128
+			first_step:   1
+			last_step:    2
+			is_workspace: true
+		},
+	]
+	defer {
+		unsafe { ivs_coal.free() }
+	}
+	pcoal, _ := assign_workspace_offsets(mut ivs_coal, bf_cfg)!
+	assert pcoal == 1152
+	assert ivs_coal[4].offset == 1024
+
+	// 4. Aggregate-size overflow rejection (unoptimized_total > max_u64), single-tensor align_up
+	//    overflow rejection (shape_1d(2^61 - 1) f64 aligned to 64B), and unset policy rejection.
+	//    Note: once unoptimized_total <= max_u64, any greedy placement has offset + aligned_size <= unoptimized_total.
+	mut ivs_ov := [
+		BufferAssignment{
+			node_id:      0
+			size_bytes:   max_u64 - 127
+			aligned_size: max_u64 - 127
+			first_step:   0
+			last_step:    1
+			is_workspace: true
+		},
+		BufferAssignment{
+			node_id:      1
+			size_bytes:   256
+			aligned_size: 256
+			first_step:   0
+			last_step:    1
+			is_workspace: true
+		},
+	]
+	defer {
+		unsafe { ivs_ov.free() }
+	}
+	if _, _ := assign_workspace_offsets(mut ivs_ov, bf_cfg) {
+		assert false
+	} else {
+		check_err_code(err, err_overflow)
+	}
+	if _, _ := assign_workspace_offsets(mut ivs_ov, MemoryPlannerConfig{
+		alignment:       64
+		reuse_policy:    .unset
+		workspace_limit: resources.unlimited_limit()
+	})
+	{
+		assert false
+	} else {
+		check_err_code(err, err_invalid_policy)
+	}
+	// Single-tensor align_up overflow in plan_memory:
+	//   (max_u64 / 8) - 1 = 2^61 - 2 elems * 8 bytes = max_u64 - 23; align_up(..., 64) overflows u64.
+	{
+		mut g_ov := new_graph(GraphConfig{ max_nodes: 4 })!
+		defer {
+			g_ov.destroy()
+		}
+		huge_s := tensor.shape_1d(i64((max_u64 / 8) - 1))!
+		h_in := g_ov.add_input(huge_s, .f64, .row_major, tensor.cpu_device())!
+		h_op := g_ov.add_unary(.relu, h_in, OpParams{})!
+		g_ov.mark_output(h_op)!
+		if _ := plan_memory(&g_ov, bf_cfg) {
+			assert false
+		} else {
+			check_err_code(err, err_overflow)
+		}
+	}
+
+	// 5. Real heterogeneous ComputeGraph where .greedy_best_fit strictly beats .greedy_first_fit,
+	//    plus zero-byte tensor, non-64 alignment (128B), pinned multi-outputs, and finite limit rejection.
+	dev := tensor.cpu_device()
+	mut g := new_graph(GraphConfig{ max_nodes: 48 })!
+	defer {
+		g.destroy()
+	}
+	w_16_128 := g.add_input(tensor.shape_2d(16, 128)!, .f64, .row_major, dev)!
+	w_128_16 := g.add_input(tensor.shape_2d(128, 16)!, .f64, .row_major, dev)!
+	w_16_48 := g.add_input(tensor.shape_2d(16, 48)!, .f64, .row_major, dev)!
+	w_48_16 := g.add_input(tensor.shape_2d(48, 16)!, .f64, .row_major, dev)!
+	mut cur := g.add_input(tensor.shape_2d(4, 16)!, .f64, .row_major, dev)!
+	z_in := g.add_input(tensor.shape_1d(0)!, .f64, .row_major, dev)!
+	z_op := g.add_unary(.relu, z_in, OpParams{})!
+	for _ in 0 .. 2 {
+		h_big := g.add_binary(.matmul, cur, w_16_128, OpParams{})!
+		h_med := g.add_binary(.matmul, cur, w_16_48, OpParams{})!
+		b_out := g.add_binary(.matmul, g.add_unary(.relu, h_big, OpParams{})!, w_128_16,
+			OpParams{})!
+		m_out := g.add_binary(.matmul, g.add_unary(.relu, h_med, OpParams{})!, w_48_16,
+			OpParams{})!
+		cur = g.add_binary(.add, b_out, m_out, OpParams{})!
+	}
+	g.mark_output(cur)!
+	g.mark_output(z_op)!
+
+	mut mp_ff := plan_memory(&g, MemoryPlannerConfig{
+		alignment:       128
+		reuse_policy:    .greedy_first_fit
+		workspace_limit: resources.unlimited_limit()
+	})!
+	defer {
+		mp_ff.destroy()
+	}
+	mut mp_bf := plan_memory(&g, MemoryPlannerConfig{
+		alignment:       128
+		reuse_policy:    .greedy_best_fit
+		workspace_limit: resources.unlimited_limit()
+	})!
+	defer {
+		mp_bf.destroy()
+	}
+	assert mp_ff.verify_non_overlapping()
+	assert mp_bf.verify_non_overlapping()
+	assert mp_bf.peak_bytes() < mp_ff.peak_bytes()
+	az := mp_bf.assignment_for(z_op) or { return error('missing z_op assignment') }
+	assert !az.is_workspace && az.aligned_size == 0 && az.offset == 0
+	if _ := plan_memory(&g, MemoryPlannerConfig{
+		alignment:       128
+		reuse_policy:    .greedy_best_fit
+		workspace_limit: resources.finite_limit(mp_bf.peak_bytes() - 1)
+	})
+	{
+		assert false
+	} else {
+		check_err_code(err, err_limit_exceeded)
+	}
+}
+
+fn test_scheduling_policy_min_peak_memory_and_validation() ! {
+	dev := tensor.cpu_device()
+	desc := compute.host_cpu_descriptor()
+	cpu_prof := compute.new_cost_profile(desc, 20.0, 40.0, 40.0, 200, 0, .estimated)!
+	ctx := bctx.background()
+
+	// 1. Zero-value and .unset fail-closed checks.
+	empty_ep := ExecutionPlan{}
+	assert empty_ep.scheduling_policy() == .unset
+	bad_ccfg := CompileConfig{
+		fp_mode:           .strict
+		nan_policy:        .reject
+		fusion_policy:     .preserve_numerics
+		transfer_policy:   .forbid_implicit
+		selection:         compute.SelectionOptions{ policy: .min_total_cost }
+		memory_config:     MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.unlimited_limit()
+		}
+		scheduling_policy: .unset
+	}
+	if _ := bad_ccfg.validate() {
+		assert false
+	} else {
+		check_err_code(err, err_invalid_policy)
+	}
+
+	// 2. Multi-branch BFS fork-join graph (6 branches x depth 4, 256 f64 elems = 2048B each):
+	//    .min_peak_memory drastically reduces peak workspace vs .min_id_topological and preserves bit-exact results.
+	mut g := new_graph(GraphConfig{ max_nodes: 64 })!
+	defer {
+		g.destroy()
+	}
+	s := tensor.shape_1d(256)!
+	x := g.add_input(s, .f64, .row_major, dev)!
+	mut branches := []int{len: 6, cap: 6}
+	defer {
+		unsafe { branches.free() }
+	}
+	for b := 0; b < 6; b++ {
+		branches[b] = g.add_unary(.scale, x, OpParams{ scalar_f64: f64(b + 1) * 0.25 })!
+	}
+	for b := 0; b < 6; b++ {
+		branches[b] = g.add_unary(.relu, branches[b], OpParams{})!
+	}
+	for b := 0; b < 6; b++ {
+		branches[b] = g.add_unary(.scale, branches[b], OpParams{ scalar_f64: 0.5 })!
+	}
+	// Duplicate-operand node add(b, b) on branch 0 to verify rem_uses accounting for repeated inputs!
+	branches[0] = g.add_binary(.add, branches[0], branches[0], OpParams{})!
+	mut sums := []int{len: 6, cap: 6}
+	defer {
+		unsafe { sums.free() }
+	}
+	for b := 0; b < 6; b++ {
+		sums[b] = g.add_unary(.sum, branches[b], OpParams{})!
+	}
+	mut acc := sums[0]
+	for b := 1; b < 6; b++ {
+		acc = g.add_binary(.add, acc, sums[b], OpParams{})!
+	}
+	g.mark_output(acc)!
+
+	if _ := topological_order_with_policy(&g, .unset) {
+		assert false
+	} else {
+		check_err_code(err, err_invalid_policy)
+	}
+	mut dst_bad := []int{len: g.node_count(), cap: g.node_count()}
+	defer {
+		unsafe { dst_bad.free() }
+	}
+	if _ := g.topological_order_with_policy_into(.unset, mut dst_bad) {
+		assert false
+	} else {
+		check_err_code(err, err_invalid_policy)
+	}
+	if _ := plan_memory_with_schedule(&g, MemoryPlannerConfig{
+		alignment:       64
+		reuse_policy:    .greedy_best_fit
+		workspace_limit: resources.unlimited_limit()
+	}, .unset)
+	{
+		assert false
+	} else {
+		check_err_code(err, err_invalid_policy)
+	}
+
+	ord_mpm := topological_order_with_policy(&g, .min_peak_memory)!
+	defer {
+		unsafe { ord_mpm.free() }
+	}
+	assert ord_mpm.len == g.node_count()
+
+	mut mp_def := plan_memory(&g, MemoryPlannerConfig{
+		alignment:       64
+		reuse_policy:    .greedy_first_fit
+		workspace_limit: resources.unlimited_limit()
+	})!
+	defer {
+		mp_def.destroy()
+	}
+	mut mp_mpm := plan_memory_with_schedule(&g, MemoryPlannerConfig{
+		alignment:       64
+		reuse_policy:    .greedy_best_fit
+		workspace_limit: resources.unlimited_limit()
+	}, .min_peak_memory)!
+	defer {
+		mp_mpm.destroy()
+	}
+	assert mp_def.verify_non_overlapping() && mp_mpm.verify_non_overlapping()
+	assert mp_mpm.peak_bytes() < mp_def.peak_bytes() / 2
+
+	mut cache := new_kernel_cache(KernelCacheConfig{ max_entries: 64, eviction: .lru })!
+	defer {
+		cache.destroy()
+	}
+	mut ep_def := compile_for_device(&g, cpu_prof, CompileConfig{
+		fp_mode:         .strict
+		nan_policy:      .reject
+		fusion_policy:   .preserve_numerics
+		transfer_policy: .forbid_implicit
+		selection:       compute.SelectionOptions{ policy: .min_total_cost }
+		memory_config:   MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_first_fit
+			workspace_limit: resources.unlimited_limit()
+		}
+	}, mut cache)!
+	defer {
+		ep_def.destroy()
+	}
+	mut ep_mpm := compile_for_device(&g, cpu_prof, CompileConfig{
+		fp_mode:           .strict
+		nan_policy:        .reject
+		fusion_policy:     .preserve_numerics
+		transfer_policy:   .forbid_implicit
+		selection:         compute.SelectionOptions{ policy: .min_total_cost }
+		memory_config:     MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.unlimited_limit()
+		}
+		scheduling_policy: .min_peak_memory
+	}, mut cache)!
+	defer {
+		ep_mpm.destroy()
+	}
+	assert ep_def.scheduling_policy() == .min_id_topological
+	assert ep_mpm.scheduling_policy() == .min_peak_memory
+	assert ep_mpm.memory_plan_non_overlapping()
+	assert ep_mpm.peak_workspace_bytes() < ep_def.peak_workspace_bytes() / 2
+
+	mut vals := []f64{len: 256, cap: 256}
+	defer {
+		unsafe { vals.free() }
+	}
+	for i := 0; i < 256; i++ {
+		vals[i] = f64((i % 13) - 6) * 0.5
+	}
+	mut tx := tensor.from_slice[f64](vals, s, .row_major)!
+	defer {
+		tx.destroy()
+	}
+	mut out_def := tensor.zeros[f64](tensor.scalar_shape(), .row_major)!
+	defer {
+		out_def.destroy()
+	}
+	mut out_mpm := tensor.zeros[f64](tensor.scalar_shape(), .row_major)!
+	defer {
+		out_mpm.destroy()
+	}
+	mut ins := [tx.as_view()!]
+	defer {
+		unsafe { ins.free() }
+	}
+	mut od := [out_def.as_mut_view()!]
+	defer {
+		unsafe { od.free() }
+	}
+	mut om := [out_mpm.as_mut_view()!]
+	defer {
+		unsafe { om.free() }
+	}
+	_ = ep_def.execute_f64(&ctx, ins, mut od)!
+	_ = ep_mpm.execute_f64(&ctx, ins, mut om)!
+	assert math.f64_bits(out_def.at([]int{})!) == math.f64_bits(out_mpm.at([]int{})!)
+
+	// 3. Error atomicity under .min_peak_memory + .greedy_best_fit (cancel, budget, NaN).
+	mut mv_om := out_mpm.as_mut_view()!
+	mv_om.fill(99.0)!
+
+	mut root_ctx := bctx.background()
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut root_ctx, 4, 4)!
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	cancel.cancel()
+	if _ := ep_mpm.execute_f64(&cctx, ins, mut om) {
+		assert false
+	} else {
+		check_err_code(err, err_canceled)
+	}
+	assert out_mpm.at([]int{})! == 99.0
+
+	mut tiny_b := resources.new_budget(resources.BudgetOptions{
+		limits:            resources.Limits{
+			soft: resources.finite_limit(64)
+			hard: resources.finite_limit(64)
+		}
+		max_active_leases: 4
+	})!
+	defer {
+		tiny_b.destroy()
+	}
+	if _ := ep_mpm.execute_f64_with_budget(&ctx, ins, mut om, mut tiny_b) {
+		assert false
+	} else {
+		check_err_code(err, err_limit_exceeded)
+	}
+	assert out_mpm.at([]int{})! == 99.0
+
+	vals[17] = math.nan()
+	mut tx_nan := tensor.from_slice[f64](vals, s, .row_major)!
+	defer {
+		tx_nan.destroy()
+	}
+	mut ins_nan := [tx_nan.as_view()!]
+	defer {
+		unsafe { ins_nan.free() }
+	}
+	if _ := ep_mpm.execute_f64(&ctx, ins_nan, mut om) {
+		assert false
+	} else {
+		check_err_code(err, err_nan_or_inf)
+	}
+	assert out_mpm.at([]int{})! == 99.0
+}
+
+struct PlanConcurrentWorkerArgs {
+	graph      &ComputeGraph
+	exec_plan  &ExecutionPlan
+	cpu_prof   compute.DeviceCostProfile
+	expected   f64
+	iterations int
+mut:
+	ok_runs int
+	errors  int
+}
+
+fn plan_concurrent_worker(arg_ptr voidptr) {
+	mut w := unsafe { &PlanConcurrentWorkerArgs(arg_ptr) }
+	ctx := bctx.background()
+	s := tensor.shape_1d(64) or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}
+	mut tx := tensor.full[f64](s, 1.5, .row_major) or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}
+	defer {
+		tx.destroy()
+	}
+	mut tout := tensor.zeros[f64](tensor.scalar_shape(), .row_major) or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}
+	defer {
+		tout.destroy()
+	}
+	mut ins := [tx.as_view() or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}]
+	defer {
+		unsafe { ins.free() }
+	}
+	mut outs := [tout.as_mut_view() or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}]
+	defer {
+		unsafe { outs.free() }
+	}
+
+	mut cache := new_kernel_cache(KernelCacheConfig{ max_entries: 32, eviction: .lru }) or {
+		errors.destroy_error(err)
+		w.errors++
+		return
+	}
+	defer {
+		cache.destroy()
+	}
+	for _ in 0 .. w.iterations {
+		mut local_ep := compile_for_device(w.graph, w.cpu_prof, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .forbid_implicit
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut cache) or {
+			errors.destroy_error(err)
+			w.errors++
+			return
+		}
+		_ = local_ep.execute_f64(&ctx, ins, mut outs) or {
+			errors.destroy_error(err)
+			local_ep.destroy()
+			w.errors++
+			return
+		}
+		v1 := tout.at([]int{}) or {
+			errors.destroy_error(err)
+			local_ep.destroy()
+			w.errors++
+			return
+		}
+		local_ep.destroy()
+
+		_ = w.exec_plan.execute_f64(&ctx, ins, mut outs) or {
+			errors.destroy_error(err)
+			w.errors++
+			return
+		}
+		v2 := tout.at([]int{}) or {
+			errors.destroy_error(err)
+			w.errors++
+			return
+		}
+		if math.f64_bits(v1) != math.f64_bits(w.expected)
+			|| math.f64_bits(v2) != math.f64_bits(w.expected) {
+			w.errors++
+			return
+		}
+		w.ok_runs++
+	}
+}
+
+fn test_concurrent_best_fit_and_min_peak_memory_tsan() ! {
+	dev := tensor.cpu_device()
+	desc := compute.host_cpu_descriptor()
+	cpu_prof := compute.new_cost_profile(desc, 20.0, 40.0, 40.0, 200, 0, .estimated)!
+	mut g := new_graph(GraphConfig{ max_nodes: 32 })!
+	defer {
+		g.destroy()
+	}
+	s := tensor.shape_1d(64)!
+	x := g.add_input(s, .f64, .row_major, dev)!
+	mut sums := []int{len: 4, cap: 4}
+	defer {
+		unsafe { sums.free() }
+	}
+	for b := 0; b < 4; b++ {
+		sc := g.add_unary(.scale, x, OpParams{ scalar_f64: f64(b + 1) })!
+		rl := g.add_unary(.relu, sc, OpParams{})!
+		sums[b] = g.add_unary(.sum, rl, OpParams{})!
+	}
+	j01 := g.add_binary(.add, sums[0], sums[1], OpParams{})!
+	j23 := g.add_binary(.add, sums[2], sums[3], OpParams{})!
+	fin := g.add_binary(.add, j01, j23, OpParams{})!
+	g.mark_output(fin)!
+
+	mut cache := new_kernel_cache(KernelCacheConfig{ max_entries: 32, eviction: .lru })!
+	defer {
+		cache.destroy()
+	}
+	mut shared_ep := compile_for_device(&g, cpu_prof, CompileConfig{
+		fp_mode:           .strict
+		nan_policy:        .reject
+		fusion_policy:     .preserve_numerics
+		transfer_policy:   .forbid_implicit
+		selection:         compute.SelectionOptions{ policy: .min_total_cost }
+		memory_config:     MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.unlimited_limit()
+		}
+		scheduling_policy: .min_peak_memory
+	}, mut cache)!
+	defer {
+		shared_ep.destroy()
+	}
+	// Expected: 64 * 1.5 * (1 + 2 + 3 + 4) = 960.0
+	expected := 960.0
+
+	p1 := unsafe { vcalloc(int(sizeof(PlanConcurrentWorkerArgs))) }
+	if p1 == unsafe { nil } {
+		return error('worker 1 alloc failed')
+	}
+	defer {
+		unsafe { free(p1) }
+	}
+	p2 := unsafe { vcalloc(int(sizeof(PlanConcurrentWorkerArgs))) }
+	if p2 == unsafe { nil } {
+		return error('worker 2 alloc failed')
+	}
+	defer {
+		unsafe { free(p2) }
+	}
+	p3 := unsafe { vcalloc(int(sizeof(PlanConcurrentWorkerArgs))) }
+	if p3 == unsafe { nil } {
+		return error('worker 3 alloc failed')
+	}
+	defer {
+		unsafe { free(p3) }
+	}
+	p4 := unsafe { vcalloc(int(sizeof(PlanConcurrentWorkerArgs))) }
+	if p4 == unsafe { nil } {
+		return error('worker 4 alloc failed')
+	}
+	defer {
+		unsafe { free(p4) }
+	}
+	mut w1 := unsafe { &PlanConcurrentWorkerArgs(p1) }
+	mut w2 := unsafe { &PlanConcurrentWorkerArgs(p2) }
+	mut w3 := unsafe { &PlanConcurrentWorkerArgs(p3) }
+	mut w4 := unsafe { &PlanConcurrentWorkerArgs(p4) }
+	unsafe {
+		*w1 = PlanConcurrentWorkerArgs{
+			graph:      &g
+			exec_plan:  &shared_ep
+			cpu_prof:   cpu_prof
+			expected:   expected
+			iterations: 8
+		}
+		*w2 = PlanConcurrentWorkerArgs{
+			graph:      &g
+			exec_plan:  &shared_ep
+			cpu_prof:   cpu_prof
+			expected:   expected
+			iterations: 8
+		}
+		*w3 = PlanConcurrentWorkerArgs{
+			graph:      &g
+			exec_plan:  &shared_ep
+			cpu_prof:   cpu_prof
+			expected:   expected
+			iterations: 8
+		}
+		*w4 = PlanConcurrentWorkerArgs{
+			graph:      &g
+			exec_plan:  &shared_ep
+			cpu_prof:   cpu_prof
+			expected:   expected
+			iterations: 8
+		}
+	}
+	t1 := spawn plan_concurrent_worker(voidptr(w1))
+	t2 := spawn plan_concurrent_worker(voidptr(w2))
+	t3 := spawn plan_concurrent_worker(voidptr(w3))
+	t4 := spawn plan_concurrent_worker(voidptr(w4))
+	t1.wait()
+	t2.wait()
+	t3.wait()
+	t4.wait()
+	assert w1.errors == 0 && w2.errors == 0 && w3.errors == 0 && w4.errors == 0
+	assert w1.ok_runs == 8 && w2.ok_runs == 8 && w3.ok_runs == 8 && w4.ok_runs == 8
+}
+
+fn test_interleaved_inputs_consistency_and_scheduling_edge_cases() ! {
+	dev := tensor.cpu_device()
+	desc := compute.host_cpu_descriptor()
+	cpu_prof := compute.new_cost_profile(desc, 20.0, 40.0, 40.0, 200, 0, .estimated)!
+	mut cache := new_kernel_cache(KernelCacheConfig{ max_entries: 64, eviction: .lru })!
+	defer {
+		cache.destroy()
+	}
+
+	// 1. Interleaved input nodes: plan_memory(.greedy_best_fit) and unfused compile(.greedy_best_fit)
+	//    must produce identical peak, offsets, and finite workspace_limit acceptance.
+	{
+		s8 := tensor.shape_1d(8)!
+		mut g := new_graph(GraphConfig{ max_nodes: 16 })!
+		defer {
+			g.destroy()
+		}
+		x := g.add_input(s8, .f64, .row_major, dev)!
+		a := g.add_unary(.relu, x, OpParams{})!
+		b := g.add_unary(.relu, a, OpParams{})!
+		c := g.add_unary(.relu, b, OpParams{})!
+		d := g.add_unary(.relu, c, OpParams{})!
+		y := g.add_input(s8, .f64, .row_major, dev)!
+		out_n := g.add_binary(.add, d, y, OpParams{})!
+		g.mark_output(out_n)!
+
+		mcfg := MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.finite_limit(128)
+		}
+		mut mp := plan_memory(&g, mcfg)!
+		defer {
+			mp.destroy()
+		}
+		mut ep := compile_for_device(&g, cpu_prof, CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .none
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   mcfg
+		}, mut cache)!
+		defer {
+			ep.destroy()
+		}
+		assert mp.peak_bytes() == 128
+		assert ep.peak_workspace_bytes() == 128
+		for si := 0; si < ep.step_count(); si++ {
+			st := ep.step_at(si)!
+			asg := mp.assignment_for(st.node_id) or { return error('missing assignment') }
+			assert asg.first_step == si
+			assert asg.offset == st.workspace_off
+		}
+	}
+
+	// 2. topological_order_with_policy_into success path, too-small dst, and error atomicity on overflow.
+	{
+		s8 := tensor.shape_1d(8)!
+		mut g := new_graph(GraphConfig{ max_nodes: 16 })!
+		defer {
+			g.destroy()
+		}
+		x := g.add_input(s8, .f64, .row_major, dev)!
+		a := g.add_unary(.relu, x, OpParams{})!
+		b := g.add_unary(.relu, x, OpParams{})!
+		d := g.add_binary(.add, a, a, OpParams{})!
+		out_n := g.add_binary(.add, d, b, OpParams{})!
+		g.mark_output(out_n)!
+
+		ord := topological_order_with_policy(&g, .min_peak_memory)!
+		defer {
+			unsafe { ord.free() }
+		}
+		mut dst := []int{len: g.node_count(), cap: g.node_count(), init: -99}
+		defer {
+			unsafe { dst.free() }
+		}
+		written := g.topological_order_with_policy_into(.min_peak_memory, mut dst)!
+		assert written == ord.len
+		for i := 0; i < written; i++ {
+			assert dst[i] == ord[i]
+		}
+		// Duplicate-operand release discriminator: once a is scheduled, d=add(a,a) frees a (delta=0)
+		// while b=relu(x) grows memory (delta=+64), so d MUST precede b!
+		mut pos_a := -1
+		mut pos_b := -1
+		mut pos_d := -1
+		for idx, nid in dst {
+			if nid == a {
+				pos_a = idx
+			} else if nid == b {
+				pos_b = idx
+			} else if nid == d {
+				pos_d = idx
+			}
+		}
+		assert pos_a < pos_d && pos_d < pos_b
+
+		mut small_dst := []int{len: 2, cap: 2, init: -77}
+		defer {
+			unsafe { small_dst.free() }
+		}
+		if _ := g.topological_order_with_policy_into(.min_peak_memory, mut small_dst) {
+			assert false
+		} else {
+			check_err_code(err, err_invalid_input)
+		}
+		assert small_dst[0] == -77 && small_dst[1] == -77
+	}
+
+	// 3. Error atomicity of schedule_nodes_into when freed-byte summation overflows u64:
+	//    two 2^63-byte non-output ops consumed together by add(a, b) overflow u64 in freed bytes;
+	//    caller-owned dst MUST remain bit-for-bit untouched.
+	{
+		huge := u64(1) << 63
+		s1 := tensor.shape_1d(1)!
+		nodes := [
+			GraphNode{
+				id:           0
+				op:           .input
+				shape:        s1
+				dtype:        .f64
+				order:        .row_major
+				device:       dev
+				input_count:  0
+				in0:          -1
+				in1:          -1
+				in2:          -1
+				payload_size: 8
+			},
+			GraphNode{
+				id:           1
+				op:           .relu
+				shape:        s1
+				dtype:        .f64
+				order:        .row_major
+				device:       dev
+				input_count:  1
+				in0:          0
+				in1:          -1
+				in2:          -1
+				payload_size: huge
+			},
+			GraphNode{
+				id:           2
+				op:           .relu
+				shape:        s1
+				dtype:        .f64
+				order:        .row_major
+				device:       dev
+				input_count:  1
+				in0:          0
+				in1:          -1
+				in2:          -1
+				payload_size: huge
+			},
+			GraphNode{
+				id:           3
+				op:           .add
+				shape:        s1
+				dtype:        .f64
+				order:        .row_major
+				device:       dev
+				input_count:  2
+				in0:          1
+				in1:          2
+				in2:          -1
+				is_output:    true
+				payload_size: 8
+			},
+		]
+		defer {
+			unsafe { nodes.free() }
+		}
+		mut sentinel_dst := []int{len: 4, cap: 4, init: -42}
+		defer {
+			unsafe { sentinel_dst.free() }
+		}
+		no_elim := []bool{}
+		if _ := schedule_nodes_into(nodes, no_elim, .min_peak_memory, 1, mut sentinel_dst) {
+			assert false
+		} else {
+			check_err_code(err, err_overflow)
+		}
+		for v in sentinel_dst {
+			assert v == -42
+		}
+	}
+
+	// 4. Alignment-sensitive ordering: 16B (lower id) vs 8B (higher id) ops.
+	//    Raw payload_size (topological_order_with_policy) picks 8B first; alignment=64
+	//    (plan_memory_with_schedule) rounds both to 64B and breaks tie by lower node id.
+	{
+		mut g := new_graph(GraphConfig{ max_nodes: 16 })!
+		defer {
+			g.destroy()
+		}
+		x2 := g.add_input(tensor.shape_1d(2)!, .f64, .row_major, dev)! // 16 B
+		x1 := g.add_input(tensor.shape_1d(1)!, .f64, .row_major, dev)! // 8 B
+		op16 := g.add_unary(.relu, x2, OpParams{})! // id 2, 16 B
+		op8 := g.add_unary(.relu, x1, OpParams{})! // id 3, 8 B
+		s16 := g.add_unary(.sum, op16, OpParams{})!
+		s8 := g.add_unary(.sum, op8, OpParams{})!
+		fin := g.add_binary(.add, s16, s8, OpParams{})!
+		g.mark_output(fin)!
+
+		ord_raw := topological_order_with_policy(&g, .min_peak_memory)!
+		defer {
+			unsafe { ord_raw.free() }
+		}
+		mut pos16_raw := -1
+		mut pos8_raw := -1
+		for idx, nid in ord_raw {
+			if nid == op16 {
+				pos16_raw = idx
+			} else if nid == op8 {
+				pos8_raw = idx
+			}
+		}
+		assert pos8_raw < pos16_raw
+
+		mut mp64 := plan_memory_with_schedule(&g, MemoryPlannerConfig{
+			alignment:       64
+			reuse_policy:    .greedy_best_fit
+			workspace_limit: resources.unlimited_limit()
+		}, .min_peak_memory)!
+		defer {
+			mp64.destroy()
+		}
+		a16 := mp64.assignment_for(op16) or { return error('missing op16') }
+		a8 := mp64.assignment_for(op8) or { return error('missing op8') }
+		assert a16.first_step < a8.first_step
+	}
+
+	// 5. Fused 3-input matmul(a,a)+a and matmul(a,a)+b with duplicate workspace-backed operands,
+	//    plus compile() distinguishing .greedy_best_fit < .greedy_first_fit on heterogeneous widths.
+	{
+		ctx := bctx.background()
+		s44 := tensor.shape_2d(4, 4)!
+		mut gf := new_graph(GraphConfig{ max_nodes: 24 })!
+		defer {
+			gf.destroy()
+		}
+		x := gf.add_input(s44, .f64, .row_major, dev)!
+		y := gf.add_input(s44, .f64, .row_major, dev)!
+		a := gf.add_unary(.relu, x, OpParams{})!
+		b := gf.add_unary(.scale, y, OpParams{ scalar_f64: 0.5 })!
+		mm1 := gf.add_binary(.matmul, a, a, OpParams{})!
+		f1 := gf.add_binary(.add, mm1, b, OpParams{})!
+		mm2 := gf.add_binary(.matmul, a, a, OpParams{})!
+		f2 := gf.add_binary(.add, mm2, a, OpParams{})!
+		fin := gf.add_binary(.add, f1, f2, OpParams{})!
+		gf.mark_output(fin)!
+
+		mut ep_ref := compile_for_device(&gf, cpu_prof, CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .none
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .no_reuse
+				workspace_limit: resources.unlimited_limit()
+			}
+		}, mut cache)!
+		defer {
+			ep_ref.destroy()
+		}
+		mut ep_mpm := compile_for_device(&gf, cpu_prof, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .forbid_implicit
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut cache)!
+		defer {
+			ep_mpm.destroy()
+		}
+		assert ep_mpm.fused_op_count() == 2
+		assert ep_mpm.memory_plan_non_overlapping()
+
+		mut tx := tensor.full[f64](s44, 1.25, .row_major)!
+		defer {
+			tx.destroy()
+		}
+		mut ty := tensor.full[f64](s44, -2.0, .row_major)!
+		defer {
+			ty.destroy()
+		}
+		mut o_ref := tensor.zeros[f64](s44, .row_major)!
+		defer {
+			o_ref.destroy()
+		}
+		mut o_mpm := tensor.zeros[f64](s44, .row_major)!
+		defer {
+			o_mpm.destroy()
+		}
+		mut ins := [tx.as_view()!, ty.as_view()!]
+		defer {
+			unsafe { ins.free() }
+		}
+		mut orv := [o_ref.as_mut_view()!]
+		defer {
+			unsafe { orv.free() }
+		}
+		mut omv := [o_mpm.as_mut_view()!]
+		defer {
+			unsafe { omv.free() }
+		}
+		_ = ep_ref.execute_f64(&ctx, ins, mut orv)!
+		_ = ep_mpm.execute_f64(&ctx, ins, mut omv)!
+		for r := i64(0); r < 4; r++ {
+			for c := i64(0); c < 4; c++ {
+				assert math.f64_bits(o_ref.at_2d(r, c)!) == math.f64_bits(o_mpm.at_2d(r,
+					c)!)
+			}
+		}
+
+		// Compile-level heterogeneous-width discriminator: .greedy_best_fit < .greedy_first_fit.
+		mut gh := new_graph(GraphConfig{ max_nodes: 32 })!
+		defer {
+			gh.destroy()
+		}
+		w16_128 := gh.add_input(tensor.shape_2d(16, 128)!, .f64, .row_major, dev)!
+		w128_16 := gh.add_input(tensor.shape_2d(128, 16)!, .f64, .row_major, dev)!
+		w16_48 := gh.add_input(tensor.shape_2d(16, 48)!, .f64, .row_major, dev)!
+		w48_16 := gh.add_input(tensor.shape_2d(48, 16)!, .f64, .row_major, dev)!
+		mut cur := gh.add_input(tensor.shape_2d(4, 16)!, .f64, .row_major, dev)!
+		for _ in 0 .. 2 {
+			hb := gh.add_binary(.matmul, cur, w16_128, OpParams{})!
+			hm := gh.add_binary(.matmul, cur, w16_48, OpParams{})!
+			bo := gh.add_binary(.matmul, gh.add_unary(.relu, hb, OpParams{})!, w128_16,
+				OpParams{})!
+			mo := gh.add_binary(.matmul, gh.add_unary(.relu, hm, OpParams{})!, w48_16,
+				OpParams{})!
+			cur = gh.add_binary(.add, bo, mo, OpParams{})!
+		}
+		gh.mark_output(cur)!
+		mut ep_ff := compile_for_device(&gh, cpu_prof, CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .none
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   MemoryPlannerConfig{
+				alignment:       128
+				reuse_policy:    .greedy_first_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+		}, mut cache)!
+		defer {
+			ep_ff.destroy()
+		}
+		mut ep_bf := compile_for_device(&gh, cpu_prof, CompileConfig{
+			fp_mode:         .strict
+			nan_policy:      .reject
+			fusion_policy:   .none
+			transfer_policy: .forbid_implicit
+			selection:       compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:   MemoryPlannerConfig{
+				alignment:       128
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+		}, mut cache)!
+		defer {
+			ep_bf.destroy()
+		}
+		assert ep_bf.peak_workspace_bytes() < ep_ff.peak_workspace_bytes()
+	}
+
+	// 6. Cross-device transfer deduplication & forbid_implicit cache atomicity under .min_peak_memory.
+	{
+		gpu_dev := tensor.Device{
+			kind: .cuda
+			id:   0
+		}
+		gpu_desc := compute.new_device_descriptor(gpu_dev, compute.cap_f64 | compute.cap_matmul,
+			0, 1 << 30, 64)!
+		gpu_prof := compute.new_cost_profile(gpu_desc, 5000.0, 900.0, 16.0, 100, 100, .estimated)!
+		mut profs := [cpu_prof, gpu_prof]
+		defer {
+			unsafe { profs.free() }
+		}
+		s64 := tensor.shape_2d(64, 64)!
+		mut gx := new_graph(GraphConfig{ max_nodes: 16 })!
+		defer {
+			gx.destroy()
+		}
+		a := gx.add_input(s64, .f64, .row_major, dev)!
+		b := gx.add_input(s64, .f64, .row_major, dev)!
+		// Two matmuls sharing input a -> transfer for a must be deduplicated (2 transfers total, not 4).
+		m1 := gx.add_binary(.matmul, a, b, OpParams{})!
+		m2 := gx.add_binary(.matmul, a, b, OpParams{})!
+		gx.mark_output(m1)!
+		gx.mark_output(m2)!
+
+		mut clean_cache := new_kernel_cache(KernelCacheConfig{ max_entries: 16, eviction: .lru })!
+		defer {
+			clean_cache.destroy()
+		}
+		if _ := compile(&gx, profs, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .forbid_implicit
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut clean_cache)
+		{
+			assert false
+		} else {
+			check_err_code(err, err_device_mismatch)
+		}
+		st_c := clean_cache.stats()
+		assert clean_cache.len() == 0 && st_c.hits == 0 && st_c.misses == 0
+
+		mut ep_x := compile(&gx, profs, CompileConfig{
+			fp_mode:           .strict
+			nan_policy:        .reject
+			fusion_policy:     .preserve_numerics
+			transfer_policy:   .insert_transfer_steps
+			selection:         compute.SelectionOptions{ policy: .min_total_cost }
+			memory_config:     MemoryPlannerConfig{
+				alignment:       64
+				reuse_policy:    .greedy_best_fit
+				workspace_limit: resources.unlimited_limit()
+			}
+			scheduling_policy: .min_peak_memory
+		}, mut clean_cache)!
+		defer {
+			ep_x.destroy()
+		}
+		assert ep_x.transfer_step_count() == 2
+		assert ep_x.step_count() == 4
+		assert ep_x.memory_plan_non_overlapping()
+		assert !ep_x.is_cpu_executable()
+	}
+}

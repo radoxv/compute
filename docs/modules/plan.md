@@ -50,7 +50,29 @@ translated into this range and freed via `base.errors.destroy_error(err)`:
   intermediate memory traffic while preserving bit-for-bit IEEE-754 identity,
   using unfused multiply-add for `fused_scale_add`),
   `.allow_fma_contraction` (contracts `fused_scale_add` to exact `math.fma`).
-- `ReusePolicy`: `.unset`, `.no_reuse`, `.greedy_first_fit`
+- `ReusePolicy`: `.unset`, `.no_reuse`, `.greedy_first_fit` (chronological
+  lowest-offset first-fit over maintained-sorted coalesced spans in strict
+  O(N^2) worst-case time, preserving exact v0.1.0 offsets), `.greedy_best_fit`
+  (opt-in size-descending placement selecting the smallest compatible coalesced
+  aligned free hole with deterministic lowest-offset tie-breaking, strict
+  O(N^2) worst-case time and O(N) space).
+- `SchedulingPolicy`: `.unset` (fails closed), `.min_id_topological`
+  (deterministic min-ID Kahn topological order; default for backward
+  compatibility), `.min_peak_memory` (opt-in memory-releasing topological order
+  scheduling `.input` nodes before ops and prioritizing ready ops maximizing
+  net freed bytes `freed_bytes - alloc_bytes` with deterministic node-ID
+  tie-breaking).
+  - `topological_order_with_policy` and `topological_order_with_policy_into`
+    rank ready ops by unaligned `payload_size` on the pre-fusion graph (error-atomic
+    on `dst`).
+  - `plan_memory_with_schedule` ranks ready ops by `cfg.alignment`-rounded
+    workspace sizes on the pre-fusion graph and records `first_step`/`last_step`
+    in executable-step coordinates (`0..exec_steps-1` for non-input ops,
+    `exec_steps` for pinned outputs), matching unfused single-device `compile()`.
+  - `compile` under `.min_id_topological` filters the original min-ID Kahn
+    order after fusion (zero v0.1.0 drift); under `.min_peak_memory`, it
+    schedules the surviving post-fusion DAG using `cfg.memory_config.alignment`-
+    rounded workspace sizes.
 - `CacheEvictionPolicy`: `.unset`, `.reject_full`, `.lru`
 - `OpParams { scalar_f64 f64, target_device tensor.Device }`:
   `scalar_f64` must be finite for `.scale`/`.axpy` (rejected with `err_nan_or_inf`);
@@ -74,13 +96,18 @@ Single owner; idempotent `destroy()` under `-gc none`.
 - Queries & validation:
   - `(g &ComputeGraph) is_valid() bool`, `node_count() int`, `input_count() int`,
     `output_count() int`, `node_info(node_id int) !GraphNodeInfo`,
-    `validate() !`, `topological_order_into(mut dst []int) !int`, and free
-    function `topological_order(g &ComputeGraph) ![]int`.
+    `validate() !`, `topological_order_into(mut dst []int) !int`,
+    `topological_order_with_policy_into(policy SchedulingPolicy, mut dst []int) !int`,
+    and free functions `topological_order(g &ComputeGraph) ![]int`,
+    `topological_order_with_policy(g &ComputeGraph, policy SchedulingPolicy) ![]int`.
 
 ## Memory Planning (`plan/memory_planner.v`)
 
 - `MemoryPlannerConfig { alignment u64, reuse_policy ReusePolicy, workspace_limit resources.Limit }` + `validate() !`
 - `plan_memory(graph &ComputeGraph, cfg MemoryPlannerConfig) !MemoryPlan`
+  (uses `.min_id_topological`) and
+  `plan_memory_with_schedule(graph &ComputeGraph, cfg MemoryPlannerConfig, policy SchedulingPolicy) !MemoryPlan`
+  (explicit `SchedulingPolicy`; fails closed on `.unset`)
 - `MemoryPlan` (single owner; idempotent `destroy()`):
   - `is_valid() bool`, `alignment() u64`, `assignment_count() int`,
     `assignment_for(node_id int) ?BufferAssignment`,
@@ -109,30 +136,39 @@ Single owner; idempotent `destroy()` under `-gc none`.
 
 ## `ExecutionPlan` (`plan/execution_plan.v`)
 
-- `CompileConfig { fp_mode kernels.FpMode, nan_policy kernels.NanPolicy, fusion_policy FusionPolicy, transfer_policy compute.TransferPolicy, selection compute.SelectionOptions, memory_config MemoryPlannerConfig }` + `validate() !`
+- `CompileConfig { fp_mode kernels.FpMode, nan_policy kernels.NanPolicy, fusion_policy FusionPolicy, transfer_policy compute.TransferPolicy, selection compute.SelectionOptions, memory_config MemoryPlannerConfig, scheduling_policy SchedulingPolicy = .min_id_topological }` + `validate() !`
+  (`scheduling_policy` defaults to `.min_id_topological` for v0.1.0 backward
+  compatibility and fails closed with `err_invalid_policy` when explicitly
+  `.unset`)
 - **Deterministic placement & transfer algorithm:**
   1. Each `.input` node carries its explicit `device`.
-  2. Each surviving op node is placed in topological order by calling
+  2. Eligible single-use intermediates (`scale+add` in either operand order,
+     and `matmul+add` with `[M,N]`, `[N]`, or `[1,N]` bias) are fused when
+     `fusion_policy != .none`, the producer is not a graph output, `use_count == 1`,
+     and operands share dtype `.f64`.
+  3. Surviving post-fusion nodes are scheduled according to
+     `cfg.scheduling_policy`: `.min_id_topological` preserves the exact min-ID
+     Kahn order, while `.min_peak_memory` computes a memory-releasing
+     topological order over the surviving post-fusion DAG using
+     `cfg.memory_config.alignment`.
+  4. Each surviving op node is placed in scheduled order by calling
      `compute.select_device(profiles, node_workload, cfg.selection)` using a
      deterministic per-node FLOPs/memory/transfer Roofline workload heuristic
      (with input-0 device locality for `input_device`, `tensor.cpu_device()`
      for `output_device`, total input payload for `transfer_in_bytes`, and
      output payload for `transfer_out_bytes`).
-  3. User-added `.transfer` nodes (`add_transfer`) are always preserved.
-  4. For every non-transfer op operand whose producer device differs from the
+  5. User-added `.transfer` nodes (`add_transfer`) are always preserved.
+  6. For every non-transfer op operand whose producer device differs from the
      consumer op's placed device:
      - Under `compute.TransferPolicy.forbid_implicit`: fails closed with
        `err_device_mismatch` (`67107`).
      - Under `compute.TransferPolicy.insert_transfer_steps`: emits an explicit
        `.transfer` `PlanStep` (deduplicated per `(src_node, target_device)`)
        before the consumer step and increments `transfer_step_count()`.
-  5. Eligible single-use intermediates (`scale+add` in either operand order,
-     and `matmul+add` with `[M,N]`, `[N]`, or `[1,N]` bias) are fused when
-     `fusion_policy != .none`, the producer is not a graph output, `use_count == 1`,
-     and operands share dtype `.f64`.
-  6. Memory planning runs before `KernelCache` commits; `compile` validates all
-     step signatures and `.reject_full` capacity before inserting into `cache`
-     so a failed `compile` leaves `cache` unchanged.
+  7. Memory planning computes liveness over the final post-fusion,
+     post-transfer `steps` sequence before `KernelCache` commits; `compile`
+     validates all step signatures and `.reject_full` capacity before inserting
+     into `cache` so a failed `compile` leaves `cache` unchanged.
 - Compilation:
   - `compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan`
   - `compile_for_device(graph &ComputeGraph, profile compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan`
@@ -141,7 +177,8 @@ Single owner; idempotent `destroy()` under `-gc none`.
     `eliminated_intermediate_count()`, `transfer_step_count()`,
     `peak_workspace_bytes()`, `unoptimized_workspace_bytes()`,
     `estimated_total_ns()`, `input_count()`, `output_count()`,
-    `memory_plan_non_overlapping()`, `is_cpu_executable()`.
+    `memory_plan_non_overlapping()`, `is_cpu_executable()`,
+    `scheduling_policy()`.
   - Host CPU execution (whole-graph error atomic on `outputs`; rejects non-`.f64`
     bindings/steps with `err_dtype_mismatch`, skips workspace allocation when
     `peak == 0`, checks pass-through values under `.reject` before committing,

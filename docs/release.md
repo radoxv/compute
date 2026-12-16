@@ -18,5 +18,5 @@
 5. Run `tools/harden-github-repo.sh` against `radoxv/compute` with the live CI
    gate check name, run `make package`, verify both inner and outer
    `SHA256SUMS` manifests from `.build/dist`, and verify an isolated unpacked
-   tarball consumer build before tagging `v0.1.0` and confirming the automatic
+   tarball consumer build before tagging a release and confirming the automatic
    GitHub Release and SLSA provenance attestation.

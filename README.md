@@ -125,10 +125,10 @@ memory reuse, `KernelCache`), both verified leak-free with `make lsan`.
 
 ## Scope & Limits
 
-- **Host CPU execution only in `v0.1.0`:** no GPU/NPU driver is bundled; external accelerators plug in through `BackendVTable` and DLPack. `ExecutionPlan.execute_f64` targets host `tensor` views and rejects non-CPU plans with `plan.err_unsupported_device`.
+- **Host CPU execution only:** no GPU/NPU driver is bundled; external accelerators plug in through `BackendVTable` and DLPack. `ExecutionPlan.execute_f64` targets host `tensor` views and rejects non-CPU plans with `plan.err_unsupported_device`.
 - **Metadata cache only:** `KernelCache` indexes content-addressed kernel descriptors without JIT compilation or native codegen.
 - **Caller-supplied cost profiles:** Roofline estimates use caller-provided `DeviceCostProfile` numbers tagged `.estimated` or `.measured`; the library never invents hardware throughput figures.
-- **64-bit little-endian C-ABI:** `BackendVTable` is verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported in `v0.1.0`.
+- **64-bit little-endian C-ABI:** `BackendVTable` is verified on Linux x86-64 and Windows x64; 32-bit C-ABI targets are unsupported.
 
 ## Documentation
 
@@ -140,8 +140,8 @@ memory reuse, `KernelCache`), both verified leak-free with `make lsan`.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 54
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 58
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

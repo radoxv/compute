@@ -51,7 +51,82 @@ mut:
 	assignments []BufferAssignment
 }
 
+fn ws_index_less(assignments []BufferAssignment, a_idx int, b_idx int, is_best_fit bool) bool {
+	a := assignments[a_idx]
+	b := assignments[b_idx]
+	if is_best_fit {
+		a_life := if a.last_step >= a.first_step { a.last_step - a.first_step } else { 0 }
+		b_life := if b.last_step >= b.first_step { b.last_step - b.first_step } else { 0 }
+		if a.aligned_size != b.aligned_size {
+			return a.aligned_size > b.aligned_size
+		}
+		if a_life != b_life {
+			return a_life > b_life
+		}
+		if a.first_step != b.first_step {
+			return a.first_step < b.first_step
+		}
+		return a.node_id < b.node_id
+	}
+	if a.first_step != b.first_step {
+		return a.first_step < b.first_step
+	}
+	if a.aligned_size != b.aligned_size {
+		return a.aligned_size > b.aligned_size
+	}
+	return a.node_id < b.node_id
+}
+
+// In-place O(N log N) worst-case heapsort for deterministic interval placement order.
+fn sort_ws_indices(mut ws_idx []int, assignments []BufferAssignment, is_best_fit bool) {
+	n := ws_idx.len
+	if n <= 1 {
+		return
+	}
+	mut start := n / 2 - 1
+	for start >= 0 {
+		sift_down_ws(mut ws_idx, start, n, assignments, is_best_fit)
+		start--
+	}
+	mut end := n - 1
+	for end > 0 {
+		tmp := ws_idx[0]
+		ws_idx[0] = ws_idx[end]
+		ws_idx[end] = tmp
+		sift_down_ws(mut ws_idx, 0, end, assignments, is_best_fit)
+		end--
+	}
+}
+
+fn sift_down_ws(mut ws_idx []int, root_in int, limit int, assignments []BufferAssignment, is_best_fit bool) {
+	mut root := root_in
+	for {
+		left := root * 2 + 1
+		if left >= limit {
+			break
+		}
+		mut largest := root
+		if ws_index_less(assignments, ws_idx[largest], ws_idx[left], is_best_fit) {
+			largest = left
+		}
+		right := left + 1
+		if right < limit && ws_index_less(assignments, ws_idx[largest], ws_idx[right], is_best_fit) {
+			largest = right
+		}
+		if largest == root {
+			break
+		}
+		tmp := ws_idx[root]
+		ws_idx[root] = ws_idx[largest]
+		ws_idx[largest] = tmp
+		root = largest
+	}
+}
+
 fn assign_workspace_offsets(mut assignments []BufferAssignment, cfg MemoryPlannerConfig) !(u64, u64) {
+	if cfg.reuse_policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset workspace reuse policy')
+	}
 	mut unopt := u64(0)
 	for a in assignments {
 		if a.is_workspace && a.aligned_size > 0 {
@@ -78,6 +153,7 @@ fn assign_workspace_offsets(mut assignments []BufferAssignment, cfg MemoryPlanne
 		}
 		peak = cur
 	} else {
+		is_best_fit := cfg.reuse_policy == .greedy_best_fit
 		mut ws_idx := []int{cap: assignments.len}
 		defer {
 			unsafe { ws_idx.free() }
@@ -87,70 +163,67 @@ fn assign_workspace_offsets(mut assignments []BufferAssignment, cfg MemoryPlanne
 				ws_idx << i
 			}
 		}
-		// Deterministic sort: (first_step asc, aligned_size desc, node_id asc).
-		for i := 1; i < ws_idx.len; i++ {
-			key := ws_idx[i]
-			ka := assignments[key]
-			mut j := i - 1
-			for j >= 0 {
-				jb := assignments[ws_idx[j]]
-				swap := jb.first_step > ka.first_step
-					|| (jb.first_step == ka.first_step && jb.aligned_size < ka.aligned_size)
-					|| (jb.first_step == ka.first_step && jb.aligned_size == ka.aligned_size
-						&& jb.node_id > ka.node_id)
-				if !swap {
-					break
-				}
-				ws_idx[j + 1] = ws_idx[j]
-				j--
-			}
-			ws_idx[j + 1] = key
-		}
+		// Deterministic O(N log N) sort:
+		// - .greedy_first_fit: (first_step asc, aligned_size desc, node_id asc) [exact v0.1.0 order]
+		// - .greedy_best_fit:  (aligned_size desc, lifetime desc, first_step asc, node_id asc)
+		sort_ws_indices(mut ws_idx, assignments, is_best_fit)
 
+		// Maintain placed strictly sorted by (offset asc, end asc) so each placement runs a single
+		// O(k) coalesced-hole sweep and O(k) insertion -> strict O(N^2) worst-case time, O(N) space.
 		mut placed := []int{cap: ws_idx.len}
 		defer {
 			unsafe { placed.free() }
 		}
-		mut cands := []u64{cap: ws_idx.len + 1}
-		defer {
-			unsafe { cands.free() }
-		}
 
 		for idx in ws_idx {
 			cur := assignments[idx]
-			cands.clear()
-			cands << 0
+			mut has_overlap := false
+			mut has_hole := false
+			mut best_hole_sz := u64(0)
+			mut best_off := u64(0)
+			mut cursor := u64(0)
+
 			for p_idx in placed {
 				p := assignments[p_idx]
 				if p.first_step <= cur.last_step && cur.first_step <= p.last_step {
-					end_p := checked_add_u64(p.offset, p.aligned_size)!
-					cands << end_p
+					has_overlap = true
+					sp_start := p.offset
+					sp_end := checked_add_u64(p.offset, p.aligned_size)!
+					if sp_start > cursor {
+						aligned_start := memory.align_up(cursor, cfg.alignment) or {
+							errors.destroy_error(err)
+							return errors.new_literal(err_overflow, .invalid_input, 'aligned workspace offset overflow')
+						}
+						if sp_start > aligned_start {
+							hole_sz := sp_start - aligned_start
+							if hole_sz >= cur.aligned_size {
+								if !is_best_fit {
+									best_off = aligned_start
+									has_hole = true
+									break
+								}
+								if !has_hole || hole_sz < best_hole_sz
+									|| (hole_sz == best_hole_sz && aligned_start < best_off) {
+									has_hole = true
+									best_hole_sz = hole_sz
+									best_off = aligned_start
+								}
+							}
+						}
+					}
+					if sp_end > cursor {
+						cursor = sp_end
+					}
 				}
 			}
 
-			mut has_best := false
-			mut best_off := u64(0)
-			for cand in cands {
-				cand_end := checked_add_u64(cand, cur.aligned_size)!
-				mut ok_cand := true
-				for p_idx in placed {
-					p := assignments[p_idx]
-					if p.first_step <= cur.last_step && cur.first_step <= p.last_step {
-						p_end := p.offset + p.aligned_size
-						if !(cand_end <= p.offset || p_end <= cand) {
-							ok_cand = false
-							break
-						}
-					}
-				}
-				if ok_cand && (!has_best || cand < best_off) {
-					has_best = true
-					best_off = cand
+			if has_overlap && !has_hole {
+				best_off = memory.align_up(cursor, cfg.alignment) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_overflow, .invalid_input, 'aligned workspace offset overflow')
 				}
 			}
-			if !has_best {
-				return errors.new_literal(err_overflow, .invalid_input, 'failed to find non-overlapping workspace offset')
-			}
+
 			end_off := checked_add_u64(best_off, cur.aligned_size)!
 			if end_off > peak {
 				peak = end_off
@@ -165,6 +238,17 @@ fn assign_workspace_offsets(mut assignments []BufferAssignment, cfg MemoryPlanne
 				is_workspace: true
 			}
 			placed << idx
+			mut ins := placed.len - 1
+			for ins > 0 {
+				prev := assignments[placed[ins - 1]]
+				prev_end := prev.offset + prev.aligned_size
+				if prev.offset < best_off || (prev.offset == best_off && prev_end <= end_off) {
+					break
+				}
+				placed[ins] = placed[ins - 1]
+				ins--
+			}
+			placed[ins] = idx
 		}
 	}
 
@@ -174,21 +258,41 @@ fn assign_workspace_offsets(mut assignments []BufferAssignment, cfg MemoryPlanne
 	return peak, unopt
 }
 
-// plan_memory computes liveness intervals and aligned non-overlapping workspace offsets for graph.
+// plan_memory computes liveness intervals and aligned non-overlapping workspace offsets for graph
+// using the default .min_id_topological schedule.
 pub fn plan_memory(graph &ComputeGraph, cfg MemoryPlannerConfig) !MemoryPlan {
+	return plan_memory_with_schedule(graph, cfg, .min_id_topological)
+}
+
+// plan_memory_with_schedule computes liveness intervals (in executable-step coordinates matching
+// ExecutionPlan steps) and aligned non-overlapping workspace offsets for graph under an explicit
+// SchedulingPolicy using cfg.alignment-rounded workspace sizes. Fails closed on .unset policy.
+pub fn plan_memory_with_schedule(graph &ComputeGraph, cfg MemoryPlannerConfig, policy SchedulingPolicy) !MemoryPlan {
 	graph.validate()!
 	cfg.validate()!
-	order := topological_order(graph)!
+	if policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset scheduling policy')
+	}
+	n := graph.nodes.len
+	mut order := []int{len: n, cap: n}
 	defer {
 		unsafe { order.free() }
 	}
-	n := graph.nodes.len
+	no_elim := []bool{}
+	schedule_nodes_into(graph.nodes, no_elim, policy, cfg.alignment, mut order)!
+
+	// Index non-input ops in executable-step coordinates (0..exec_steps-1) so liveness intervals
+	// match ExecutionPlan steps even when input nodes are interleaved with ops.
 	mut step_of := []int{len: n, cap: n, init: -1}
 	defer {
 		unsafe { step_of.free() }
 	}
-	for idx, nid in order {
-		step_of[nid] = idx
+	mut exec_steps := 0
+	for nid in order {
+		if graph.nodes[nid].op != .input {
+			step_of[nid] = exec_steps
+			exec_steps++
+		}
 	}
 
 	mut ok := false
@@ -223,22 +327,7 @@ pub fn plan_memory(graph &ComputeGraph, cfg MemoryPlannerConfig) !MemoryPlan {
 			is_ws = true
 		}
 		first := step_of[u.id]
-		mut last := first
-		if u.is_output {
-			last = order.len
-		} else {
-			for v in graph.nodes {
-				if v.op == .input {
-					continue
-				}
-				used := (v.input_count >= 1 && v.in0 == u.id)
-					|| (v.input_count >= 2 && v.in1 == u.id)
-					|| (v.input_count >= 3 && v.in2 == u.id)
-				if used && step_of[v.id] > last {
-					last = step_of[v.id]
-				}
-			}
-		}
+		last := if u.is_output { exec_steps } else { first }
 		assignments[u.id] = BufferAssignment{
 			node_id:      u.id
 			offset:       0
@@ -247,6 +336,37 @@ pub fn plan_memory(graph &ComputeGraph, cfg MemoryPlannerConfig) !MemoryPlan {
 			first_step:   first
 			last_step:    last
 			is_workspace: is_ws
+		}
+	}
+
+	for v in graph.nodes {
+		if v.op == .input {
+			continue
+		}
+		sv := step_of[v.id]
+		if v.input_count >= 1 && v.in0 >= 0 && graph.nodes[v.in0].op != .input
+			&& !graph.nodes[v.in0].is_output && sv > assignments[v.in0].last_step {
+			cur_a := assignments[v.in0]
+			assignments[v.in0] = BufferAssignment{
+				...cur_a
+				last_step: sv
+			}
+		}
+		if v.input_count >= 2 && v.in1 >= 0 && graph.nodes[v.in1].op != .input
+			&& !graph.nodes[v.in1].is_output && sv > assignments[v.in1].last_step {
+			cur_a := assignments[v.in1]
+			assignments[v.in1] = BufferAssignment{
+				...cur_a
+				last_step: sv
+			}
+		}
+		if v.input_count >= 3 && v.in2 >= 0 && graph.nodes[v.in2].op != .input
+			&& !graph.nodes[v.in2].is_output && sv > assignments[v.in2].last_step {
+			cur_a := assignments[v.in2]
+			assignments[v.in2] = BufferAssignment{
+				...cur_a
+				last_step: sv
+			}
 		}
 	}
 

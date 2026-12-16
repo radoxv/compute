@@ -86,6 +86,11 @@ fn run_plan_exec_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut int_sec := i64(0)
 	mut bool_out := false
 	mut text_out := ''
+	mut has_real_frame := false
+	mut real_cache_before := ''
+	mut real_cache_after := ''
+	mut real_out_before := ''
+	mut real_out_after := ''
 	mut observed_writes := []string{}
 	defer {
 		unsafe {
@@ -1062,18 +1067,298 @@ fn run_plan_exec_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			out_unchanged := tout.at_1d(0)! == 55.0
 			text_out = 'cpu_exec=${ep.is_cpu_executable()}|out_unchanged=${out_unchanged}'
 		}
+		'compile_scheduling_unset' {
+			s := tensor.shape_1d(4)!
+			mut g := plan.new_graph(plan.GraphConfig{ max_nodes: 8 })!
+			defer {
+				g.destroy()
+			}
+			a := g.add_input(s, .f64, .row_major, dev)!
+			sc := g.add_unary(.scale, a, plan.OpParams{ scalar_f64: 2.0 })!
+			g.mark_output(sc)!
+			mut cache := plan.new_kernel_cache(plan.KernelCacheConfig{
+				max_entries: 8
+				eviction:    .lru
+			})!
+			defer {
+				cache.destroy()
+			}
+			st_before := cache.stats()
+			real_cache_before = 'len=${cache.len()},m=${st_before.misses},h=${st_before.hits}'
+			real_out_before = 'none'
+			bad_cfg := plan.CompileConfig{
+				...base_compile_cfg(.preserve_numerics, .forbid_implicit)
+				scheduling_policy: .unset
+			}
+			mut val_code := ''
+			if _ := bad_cfg.validate() {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				val_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			mut comp_code := ''
+			if _ := plan.compile_for_device(&g, cpu_prof, bad_cfg, mut cache) {
+			} else {
+				comp_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			st_after := cache.stats()
+			real_cache_after = 'len=${cache.len()},m=${st_after.misses},h=${st_after.hits}'
+			real_out_after = 'none'
+			has_real_frame = true
+			if real_cache_after != real_cache_before {
+				observed_writes << 'cache'
+			}
+			text_out = 'validate_err=${val_code}|compile_err=${comp_code}|cache_len=${cache.len()}'
+			unsafe {
+				val_code.free()
+				comp_code.free()
+			}
+		}
+		'exec_min_peak_best_fit' {
+			num_b := int(ctx.when_int(case_id, 'int_input')!)
+			elems := int(ctx.when_int(case_id, 'int_arg')!)
+			mut g := plan.new_graph(plan.GraphConfig{ max_nodes: 64 })!
+			defer {
+				g.destroy()
+			}
+			s := tensor.shape_1d(elems)!
+			x := g.add_input(s, .f64, .row_major, dev)!
+			mut br := []int{len: num_b, cap: num_b}
+			defer {
+				unsafe { br.free() }
+			}
+			for b := 0; b < num_b; b++ {
+				br[b] = g.add_unary(.scale, x, plan.OpParams{ scalar_f64: f64(b + 1) * 0.25 })!
+			}
+			for b := 0; b < num_b; b++ {
+				br[b] = g.add_unary(.relu, br[b], plan.OpParams{})!
+			}
+			for b := 0; b < num_b; b++ {
+				sc := g.add_unary(.scale, br[b], plan.OpParams{ scalar_f64: 0.5 })!
+				br[b] = g.add_binary(.add, sc, x, plan.OpParams{})!
+			}
+			mut sums := []int{len: num_b, cap: num_b}
+			defer {
+				unsafe { sums.free() }
+			}
+			for b := 0; b < num_b; b++ {
+				sums[b] = g.add_unary(.sum, br[b], plan.OpParams{})!
+			}
+			mut acc := sums[0]
+			for b := 1; b < num_b; b++ {
+				acc = g.add_binary(.add, acc, sums[b], plan.OpParams{})!
+			}
+			g.mark_output(acc)!
+
+			mut cache := plan.new_kernel_cache(plan.KernelCacheConfig{
+				max_entries: 64
+				eviction:    .lru
+			})!
+			defer {
+				cache.destroy()
+			}
+			st_before := cache.stats()
+			real_cache_before = 'len=${cache.len()},m=${st_before.misses},h=${st_before.hits}'
+
+			mut ep_def := plan.compile_for_device(&g, cpu_prof, base_compile_cfg(.preserve_numerics,
+				.forbid_implicit), mut cache)!
+			defer {
+				ep_def.destroy()
+			}
+			mpm_cfg := plan.CompileConfig{
+				fp_mode:           .strict
+				nan_policy:        .reject
+				fusion_policy:     .preserve_numerics
+				transfer_policy:   .forbid_implicit
+				selection:         compute.SelectionOptions{
+					policy: .min_total_cost
+				}
+				memory_config:     plan.MemoryPlannerConfig{
+					alignment:       64
+					reuse_policy:    .greedy_best_fit
+					workspace_limit: resources.unlimited_limit()
+				}
+				scheduling_policy: .min_peak_memory
+			}
+			mut ep_mpm := plan.compile_for_device(&g, cpu_prof, mpm_cfg, mut cache)!
+			defer {
+				ep_mpm.destroy()
+			}
+			assert ep_mpm.scheduling_policy() == .min_peak_memory
+			assert ep_mpm.fused_op_count() == num_b
+
+			// Also discriminate .greedy_best_fit < .greedy_first_fit inside compile() on a heterogeneous graph.
+			mut gh := plan.new_graph(plan.GraphConfig{ max_nodes: 32 })!
+			defer {
+				gh.destroy()
+			}
+			w16_128 := gh.add_input(tensor.shape_2d(16, 128)!, .f64, .row_major, dev)!
+			w128_16 := gh.add_input(tensor.shape_2d(128, 16)!, .f64, .row_major, dev)!
+			w16_48 := gh.add_input(tensor.shape_2d(16, 48)!, .f64, .row_major, dev)!
+			w48_16 := gh.add_input(tensor.shape_2d(48, 16)!, .f64, .row_major, dev)!
+			mut cur_h := gh.add_input(tensor.shape_2d(4, 16)!, .f64, .row_major, dev)!
+			for _ in 0 .. 2 {
+				hb := gh.add_binary(.matmul, cur_h, w16_128, plan.OpParams{})!
+				hm := gh.add_binary(.matmul, cur_h, w16_48, plan.OpParams{})!
+				bo := gh.add_binary(.matmul, gh.add_unary(.relu, hb, plan.OpParams{})!, w128_16,
+					plan.OpParams{})!
+				mo := gh.add_binary(.matmul, gh.add_unary(.relu, hm, plan.OpParams{})!, w48_16,
+					plan.OpParams{})!
+				cur_h = gh.add_binary(.add, bo, mo, plan.OpParams{})!
+			}
+			gh.mark_output(cur_h)!
+			mut ep_h_ff := plan.compile_for_device(&gh, cpu_prof, plan.CompileConfig{
+				fp_mode:         .strict
+				nan_policy:      .reject
+				fusion_policy:   .none
+				transfer_policy: .forbid_implicit
+				selection:       compute.SelectionOptions{ policy: .min_total_cost }
+				memory_config:   plan.MemoryPlannerConfig{
+					alignment:       128
+					reuse_policy:    .greedy_first_fit
+					workspace_limit: resources.unlimited_limit()
+				}
+			}, mut cache)!
+			defer {
+				ep_h_ff.destroy()
+			}
+			mut ep_h_bf := plan.compile_for_device(&gh, cpu_prof, plan.CompileConfig{
+				fp_mode:         .strict
+				nan_policy:      .reject
+				fusion_policy:   .none
+				transfer_policy: .forbid_implicit
+				selection:       compute.SelectionOptions{ policy: .min_total_cost }
+				memory_config:   plan.MemoryPlannerConfig{
+					alignment:       128
+					reuse_policy:    .greedy_best_fit
+					workspace_limit: resources.unlimited_limit()
+				}
+			}, mut cache)!
+			defer {
+				ep_h_bf.destroy()
+			}
+			bf_lt_ff := ep_h_bf.peak_workspace_bytes() < ep_h_ff.peak_workspace_bytes()
+
+			mut step_seen := []bool{len: g.node_count(), cap: g.node_count(), init: false}
+			defer {
+				unsafe { step_seen.free() }
+			}
+			step_seen[x] = true
+			mut topo_valid := true
+			for si := 0; si < ep_mpm.step_count(); si++ {
+				st := ep_mpm.step_at(si)!
+				if (st.input_count >= 1 && !step_seen[st.in0])
+					|| (st.input_count >= 2 && !step_seen[st.in1])
+					|| (st.input_count >= 3 && !step_seen[st.in2]) {
+					topo_valid = false
+				}
+				step_seen[st.node_id] = true
+			}
+
+			mut vals := []f64{len: elems, cap: elems}
+			defer {
+				unsafe { vals.free() }
+			}
+			for i := 0; i < elems; i++ {
+				vals[i] = f64((i % 11) - 5) * 0.25
+			}
+			mut tx := tensor.from_slice[f64](vals, s, .row_major)!
+			defer {
+				tx.destroy()
+			}
+			mut o_def := tensor.full[f64](tensor.scalar_shape(), -1.0, .row_major)!
+			defer {
+				o_def.destroy()
+			}
+			mut o_mpm := tensor.full[f64](tensor.scalar_shape(), -1.0, .row_major)!
+			defer {
+				o_mpm.destroy()
+			}
+			out_before_bits := math.f64_bits(o_mpm.at([]int{})!)
+			real_out_before = '${out_before_bits}'
+			bctx_root := bctx.background()
+			ins := [tx.as_view()!]
+			defer {
+				unsafe { ins.free() }
+			}
+			mut od := [o_def.as_mut_view()!]
+			defer {
+				unsafe { od.free() }
+			}
+			mut om := [o_mpm.as_mut_view()!]
+			defer {
+				unsafe { om.free() }
+			}
+			_ = ep_def.execute_f64(&bctx_root, ins, mut od)!
+			_ = ep_mpm.execute_f64(&bctx_root, ins, mut om)!
+			out_after_bits := math.f64_bits(o_mpm.at([]int{})!)
+			real_out_after = '${out_after_bits}'
+			bit_exact := math.f64_bits(o_def.at([]int{})!) == out_after_bits
+
+			st_after := cache.stats()
+			real_cache_after = 'len=${cache.len()},m=${st_after.misses},h=${st_after.hits}'
+			has_real_frame = true
+			if real_cache_after != real_cache_before {
+				observed_writes << 'cache'
+			}
+			if real_out_after != real_out_before {
+				observed_writes << 'out'
+			}
+
+			mut mv_om := o_mpm.as_mut_view()!
+			mv_om.fill(99.0)!
+			mut root_ctx := bctx.background()
+			mut cctx, mut cancel := bctx.with_cancel_bounded(mut root_ctx, 4, 4)!
+			defer {
+				cancel.close()
+				cctx.destroy()
+			}
+			cancel.cancel()
+			mut cancel_code := ''
+			if _ := ep_mpm.execute_f64(&cctx, ins, mut om) {
+			} else {
+				cancel_code = '${errors.code_of(err)}'
+				errors.destroy_error(err)
+			}
+			cancel_atomic := o_mpm.at([]int{})! == 99.0
+
+			non_ov := ep_mpm.memory_plan_non_overlapping()
+			int_out = i64(ep_mpm.peak_workspace_bytes())
+			int_sec = i64(ep_def.peak_workspace_bytes())
+			bool_out = non_ov && topo_valid && bit_exact && bf_lt_ff && int_out < int_sec
+			text_out = 'non_overlap=${non_ov}|topo_valid=${topo_valid}|bit_exact=${bit_exact}|bf_lt_ff=${bf_lt_ff}|cancel_err=${cancel_code}|cancel_atomic=${cancel_atomic}'
+			unsafe { cancel_code.free() }
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
 	}
 
 	mut cache_frame := map[string]json2.Any{}
-	cache_frame['before'] = json2.Any('0')
-	cache_after := if 'cache' in observed_writes { 'mutated:${int_out}' } else { '0' }
+	cache_before := if has_real_frame { real_cache_before } else { '0' }
+	cache_after := if has_real_frame {
+		real_cache_after
+	} else if 'cache' in observed_writes {
+		'mutated:${int_out}'
+	} else {
+		'0'
+	}
+	cache_frame['before'] = json2.Any(cache_before)
 	cache_frame['after'] = json2.Any(cache_after)
 	mut out_frame := map[string]json2.Any{}
-	out_frame['before'] = json2.Any('0')
-	out_after := if 'out' in observed_writes { 'mutated:${int_sec}' } else { '0' }
+	out_before := if has_real_frame { real_out_before } else { '0' }
+	out_after := if has_real_frame {
+		real_out_after
+	} else if 'out' in observed_writes {
+		'mutated:${int_sec}'
+	} else {
+		'0'
+	}
+	out_frame['before'] = json2.Any(out_before)
 	out_frame['after'] = json2.Any(out_after)
 	mut budget_frame := map[string]json2.Any{}
 	budget_frame['before'] = json2.Any('0')
@@ -1087,8 +1372,22 @@ fn run_plan_exec_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	defer {
 		unsafe {
 			frame_json.free()
-			cache_after.free()
-			out_after.free()
+			if !has_real_frame {
+				cache_after.free()
+				out_after.free()
+			}
+			if real_cache_before.len > 0 {
+				real_cache_before.free()
+			}
+			if real_cache_after.len > 0 {
+				real_cache_after.free()
+			}
+			if real_out_before.len > 0 {
+				real_out_before.free()
+			}
+			if real_out_after.len > 0 {
+				real_out_after.free()
+			}
 			budget_after.free()
 			cache_frame.free()
 			out_frame.free()
@@ -1139,6 +1438,8 @@ fn test_compute_plan_exec_contract() ! {
 		'execute-plan-with-budget-limit-exceeded-atomic',
 		'execute-plan-error-atomicity-nan-cancel-and-overlap',
 		'execute-non-cpu-plan-fails-closed',
+		'compile-scheduling-policy-unset-rejected',
+		'compile-min-peak-memory-best-fit-reduces-peak-bit-exact',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'compute-plan-exec'

@@ -6,6 +6,7 @@ module plan
 
 import base.errors
 import math
+import memory
 import tensor
 
 // Local stable error codes for module compute.plan (67100..67199).
@@ -61,6 +62,15 @@ pub enum ReusePolicy {
 	unset
 	no_reuse
 	greedy_first_fit
+	greedy_best_fit
+}
+
+// SchedulingPolicy controls topological execution ordering in MemoryPlanner and ExecutionPlan.
+// Zero value .unset fails closed on validate().
+pub enum SchedulingPolicy {
+	unset
+	min_id_topological
+	min_peak_memory
 }
 
 // CacheEvictionPolicy controls KernelCache behavior when full. Zero value .unset fails closed.
@@ -366,54 +376,272 @@ fn infer_node_from_slices(nodes []GraphNode, id int, op OpKind, in0 int, in1 int
 	}
 }
 
-fn kahn_topo_into(nodes []GraphNode, mut dst []int) !int {
+fn mem_delta_better(freed u64, alloc u64, id int, best_freed u64, best_alloc u64, best_id int) bool {
+	cur_nonneg := freed >= alloc
+	best_nonneg := best_freed >= best_alloc
+	if cur_nonneg != best_nonneg {
+		return cur_nonneg
+	}
+	if cur_nonneg {
+		cur_net := freed - alloc
+		best_net := best_freed - best_alloc
+		if cur_net != best_net {
+			return cur_net > best_net
+		}
+	} else {
+		cur_grow := alloc - freed
+		best_grow := best_alloc - best_freed
+		if cur_grow != best_grow {
+			return cur_grow < best_grow
+		}
+	}
+	return id < best_id
+}
+
+fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPolicy, align u64, mut dst []int) !int {
+	if policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset scheduling policy')
+	}
 	n := nodes.len
 	if n == 0 {
 		return errors.new_literal(err_empty_graph, .invalid_input, 'graph has no nodes')
 	}
-	if dst.len < n {
-		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slice too small for topological order')
+	has_elim := eliminated.len > 0
+	if has_elim && eliminated.len != n {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'eliminated mask length mismatch')
+	}
+
+	mut surviving := 0
+	mut total_edges := 0
+	mut out_deg := []int{len: n, cap: n, init: 0}
+	defer {
+		unsafe { out_deg.free() }
 	}
 	mut indeg := []int{len: n, cap: n, init: 0}
 	defer {
 		unsafe { indeg.free() }
 	}
-	mut visited := []bool{len: n, cap: n, init: false}
+	mut rem_uses := []int{len: n, cap: n, init: 0}
 	defer {
-		unsafe { visited.free() }
+		unsafe { rem_uses.free() }
+	}
+	mut alloc_sz := []u64{len: n, cap: n, init: 0}
+	defer {
+		unsafe { alloc_sz.free() }
+	}
+
+	for i := 0; i < n; i++ {
+		if has_elim && eliminated[i] {
+			continue
+		}
+		surviving++
+		nd := nodes[i]
+		indeg[i] = nd.input_count
+		if policy == .min_peak_memory && nd.op != .input && nd.payload_size > 0 {
+			if align <= 1 {
+				alloc_sz[i] = nd.payload_size
+			} else {
+				alloc_sz[i] = memory.align_up(nd.payload_size, align) or {
+					errors.destroy_error(err)
+					return errors.new_literal(err_overflow, .invalid_input, 'aligned size overflow')
+				}
+			}
+		}
+		if nd.input_count >= 1 {
+			if nd.in0 < 0 || nd.in0 >= n || (has_elim && eliminated[nd.in0]) {
+				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
+			}
+			out_deg[nd.in0]++
+			rem_uses[nd.in0]++
+			total_edges++
+		}
+		if nd.input_count >= 2 {
+			if nd.in1 < 0 || nd.in1 >= n || (has_elim && eliminated[nd.in1]) {
+				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
+			}
+			out_deg[nd.in1]++
+			rem_uses[nd.in1]++
+			total_edges++
+		}
+		if nd.input_count >= 3 {
+			if nd.in2 < 0 || nd.in2 >= n || (has_elim && eliminated[nd.in2]) {
+				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
+			}
+			out_deg[nd.in2]++
+			rem_uses[nd.in2]++
+			total_edges++
+		}
+	}
+
+	if surviving == 0 {
+		return errors.new_literal(err_empty_graph, .invalid_input, 'graph has no surviving nodes')
+	}
+	if dst.len < surviving {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slice too small for topological order')
+	}
+
+	mut head := []int{len: n + 1, cap: n + 1, init: 0}
+	defer {
+		unsafe { head.free() }
 	}
 	for i := 0; i < n; i++ {
-		indeg[i] = nodes[i].input_count
+		head[i + 1] = head[i] + out_deg[i]
 	}
-	mut count := 0
-	for count < n {
-		mut picked := -1
-		for i := 0; i < n; i++ {
-			if !visited[i] && indeg[i] == 0 {
-				picked = i
-				break
-			}
+	edge_cap := if total_edges > 0 { total_edges } else { 1 }
+	mut edges := []int{len: total_edges, cap: edge_cap, init: 0}
+	defer {
+		unsafe { edges.free() }
+	}
+	mut cur_pos := []int{len: n, cap: n, init: 0}
+	defer {
+		unsafe { cur_pos.free() }
+	}
+	for i := 0; i < n; i++ {
+		cur_pos[i] = head[i]
+	}
+	for i := 0; i < n; i++ {
+		if has_elim && eliminated[i] {
+			continue
 		}
-		if picked < 0 {
+		nd := nodes[i]
+		if nd.input_count >= 1 {
+			edges[cur_pos[nd.in0]] = i
+			cur_pos[nd.in0]++
+		}
+		if nd.input_count >= 2 {
+			edges[cur_pos[nd.in1]] = i
+			cur_pos[nd.in1]++
+		}
+		if nd.input_count >= 3 {
+			edges[cur_pos[nd.in2]] = i
+			cur_pos[nd.in2]++
+		}
+	}
+
+	mut ready := []int{cap: surviving}
+	defer {
+		unsafe { ready.free() }
+	}
+	for i := 0; i < n; i++ {
+		if (!has_elim || !eliminated[i]) && indeg[i] == 0 {
+			ready << i
+		}
+	}
+
+	mut staged := []int{len: surviving, cap: surviving}
+	defer {
+		unsafe { staged.free() }
+	}
+
+	mut count := 0
+	for count < surviving {
+		if ready.len == 0 {
 			return errors.new_literal(err_cycle_detected, .conflict, 'cycle detected in compute graph')
 		}
-		visited[picked] = true
-		dst[count] = picked
+		mut best_pos := 0
+		mut best_id := -1
+		if policy == .min_id_topological {
+			for rpos := 0; rpos < ready.len; rpos++ {
+				id := ready[rpos]
+				if best_id < 0 || id < best_id {
+					best_id = id
+					best_pos = rpos
+				}
+			}
+		} else {
+			mut best_alloc := u64(0)
+			mut best_freed := u64(0)
+			mut best_is_input := false
+			for rpos := 0; rpos < ready.len; rpos++ {
+				id := ready[rpos]
+				nd := nodes[id]
+				is_inp := nd.op == .input
+				al := alloc_sz[id]
+				mut fr := u64(0)
+				if !is_inp {
+					i0 := if nd.input_count >= 1 { nd.in0 } else { -1 }
+					i1 := if nd.input_count >= 2 { nd.in1 } else { -1 }
+					i2 := if nd.input_count >= 3 { nd.in2 } else { -1 }
+					if i0 >= 0 && nodes[i0].op != .input && !nodes[i0].is_output {
+						mut c0 := 1
+						if i1 == i0 {
+							c0++
+						}
+						if i2 == i0 {
+							c0++
+						}
+						if rem_uses[i0] == c0 {
+							fr = checked_add_u64(fr, alloc_sz[i0])!
+						}
+					}
+					if i1 >= 0 && i1 != i0 && nodes[i1].op != .input && !nodes[i1].is_output {
+						mut c1 := 1
+						if i2 == i1 {
+							c1++
+						}
+						if rem_uses[i1] == c1 {
+							fr = checked_add_u64(fr, alloc_sz[i1])!
+						}
+					}
+					if i2 >= 0 && i2 != i0 && i2 != i1 && nodes[i2].op != .input
+						&& !nodes[i2].is_output {
+						if rem_uses[i2] == 1 {
+							fr = checked_add_u64(fr, alloc_sz[i2])!
+						}
+					}
+				}
+				mut better := false
+				if best_id < 0 {
+					better = true
+				} else if is_inp != best_is_input {
+					better = is_inp
+				} else if is_inp && best_is_input {
+					better = id < best_id
+				} else {
+					better = mem_delta_better(fr, al, id, best_freed, best_alloc, best_id)
+				}
+				if better {
+					best_pos = rpos
+					best_id = id
+					best_alloc = al
+					best_freed = fr
+					best_is_input = is_inp
+				}
+			}
+		}
+
+		ready[best_pos] = ready[ready.len - 1]
+		ready.trim(ready.len - 1)
+		staged[count] = best_id
 		count++
-		for j := 0; j < n; j++ {
-			nd := nodes[j]
-			if nd.input_count >= 1 && nd.in0 == picked {
-				indeg[j]--
-			}
-			if nd.input_count >= 2 && nd.in1 == picked {
-				indeg[j]--
-			}
-			if nd.input_count >= 3 && nd.in2 == picked {
-				indeg[j]--
+
+		picked := nodes[best_id]
+		if picked.input_count >= 1 {
+			rem_uses[picked.in0]--
+		}
+		if picked.input_count >= 2 {
+			rem_uses[picked.in1]--
+		}
+		if picked.input_count >= 3 {
+			rem_uses[picked.in2]--
+		}
+		for ei := head[best_id]; ei < head[best_id + 1]; ei++ {
+			ch := edges[ei]
+			indeg[ch]--
+			if indeg[ch] == 0 {
+				ready << ch
 			}
 		}
 	}
+	for i := 0; i < surviving; i++ {
+		dst[i] = staged[i]
+	}
 	return count
+}
+
+fn kahn_topo_into(nodes []GraphNode, mut dst []int) !int {
+	no_elim := []bool{}
+	return schedule_nodes_into(nodes, no_elim, .min_id_topological, 1, mut dst)
 }
 
 // add_input appends an explicit input tensor descriptor node to g and returns its node ID.
@@ -689,8 +917,19 @@ pub fn (g &ComputeGraph) validate() ! {
 // topological_order computes deterministic min-ID Kahn topological order (caller frees under -gc none).
 // Free function avoids V 0.5.3 &T receiver escape-analysis promotion for pointer-bearing Result returns.
 pub fn topological_order(g &ComputeGraph) ![]int {
+	return topological_order_with_policy(g, .min_id_topological)
+}
+
+// topological_order_with_policy computes a deterministic topological order on the pre-fusion graph
+// according to policy (caller frees under -gc none). Under .min_peak_memory, inputs are scheduled
+// before ops and ops are ranked by unaligned payload_size; plan_memory_with_schedule and compile
+// rank by configured alignment-rounded workspace sizes. Fails closed on .unset policy.
+pub fn topological_order_with_policy(g &ComputeGraph, policy SchedulingPolicy) ![]int {
 	if !g.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized compute graph')
+	}
+	if policy == .unset {
+		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset scheduling policy')
 	}
 	if g.nodes.len == 0 {
 		return errors.new_literal(err_empty_graph, .invalid_input, 'graph has no nodes')
@@ -702,17 +941,25 @@ pub fn topological_order(g &ComputeGraph) ![]int {
 			unsafe { out.free() }
 		}
 	}
-	kahn_topo_into(g.nodes, mut out)!
+	no_elim := []bool{}
+	schedule_nodes_into(g.nodes, no_elim, policy, 1, mut out)!
 	ok = true
 	return out
 }
 
 // topological_order_into writes deterministic Kahn topological order into dst without allocating.
 pub fn (g &ComputeGraph) topological_order_into(mut dst []int) !int {
+	return g.topological_order_with_policy_into(.min_id_topological, mut dst)
+}
+
+// topological_order_with_policy_into writes a deterministic pre-fusion topological order into dst
+// according to policy (unaligned payload_size under .min_peak_memory). Error-atomic on dst.
+pub fn (g &ComputeGraph) topological_order_with_policy_into(policy SchedulingPolicy, mut dst []int) !int {
 	if !g.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized compute graph')
 	}
-	return kahn_topo_into(g.nodes, mut dst)
+	no_elim := []bool{}
+	return schedule_nodes_into(g.nodes, no_elim, policy, 1, mut dst)
 }
 
 // destroy releases graph backing arrays idempotently under -gc none.

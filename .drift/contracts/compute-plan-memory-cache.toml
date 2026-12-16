@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "compute-plan-memory-cache"
-intent = "Verify MemoryPlanner liveness interval reuse, non-overlapping simultaneous workspace guarantees on chains and diamond DAGs, alignment and finite workspace limits, and KernelCache content-addressed keying with strict ISA-mask and precision/fusion isolation plus reject_full and LRU eviction policies."
+intent = "Verify MemoryPlanner liveness interval reuse (.greedy_first_fit and opt-in .greedy_best_fit aligned best-fit hole selection), opt-in .min_peak_memory topological scheduling, non-overlapping simultaneous workspace guarantees on chains and diamond/branching DAGs, alignment and finite workspace limits, and KernelCache content-addressed keying with strict ISA-mask and precision/fusion isolation plus reject_full and LRU eviction policies."
 
 [use]
 profile = "compute-api@1"
@@ -9,7 +9,7 @@ profile = "compute-api@1"
 surface = "compute.plan.resources"
 writes = ["cache"]
 reads = []
-indirect = "none"
+indirect = ["plan/plan.v"]
 
 [bind]
 code = ["plan/memory_planner.v", "plan/kernel_cache.v", "plan/plan_test.v", "plan/plan_laws_test.v"]
@@ -127,6 +127,34 @@ then.error_code = ""
 then.int_output = 2
 then.int_secondary = 1
 then.text_output = "a_present=true|b_evicted=true|c_present=true"
+
+[cases.memory-planner-best-fit-reduces-heterogeneous-peak]
+at = ["unit"]
+writes = []
+when.operation = "memplan_best_fit_hetero"
+when.text_arg = "two_stage_asym_branches:widths=16->(128,48)->16,align=128"
+when.int_arg = 128
+then.ok = true
+then.error_code = ""
+then.int_output = 9728
+then.int_secondary = 10752
+then.bool_output = true
+then.text_output = "non_overlap=true|aligned=true|bf_lt_ff=true|limit_err=67108"
+
+[cases.memory-planner-schedule-min-peak-memory-and-unset-rejected]
+at = ["unit"]
+writes = []
+when.operation = "memplan_min_peak_schedule"
+when.text_arg = "bfs_6_branches_depth3_256f64,align=64"
+when.int_input = 6
+when.int_arg = 256
+when.int_limit = 64
+then.ok = true
+then.error_code = ""
+then.int_output = 4224
+then.int_secondary = 14336
+then.bool_output = true
+then.text_output = "non_overlap=true|topo_valid=true|mpm_lt_default=true|unset_err=67101"
 
 [approval]
 behavior_ref = "dr2b:5ba44cdd209d"

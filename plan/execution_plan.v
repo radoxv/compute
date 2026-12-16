@@ -10,22 +10,24 @@ import math
 import memory
 import tensor
 
-// CompileConfig configures numeric, fusion, transfer, device-selection, and memory-planning policies.
-// Zero value fails closed on validate().
+// CompileConfig configures numeric, fusion, transfer, device-selection, memory-planning, and
+// scheduling policies. Zero value fails closed on validate(); scheduling_policy defaults to
+// .min_id_topological for backward compatibility and fails closed when explicitly set to .unset.
 pub struct CompileConfig {
 pub:
-	fp_mode         kernels.FpMode
-	nan_policy      kernels.NanPolicy
-	fusion_policy   FusionPolicy
-	transfer_policy compute.TransferPolicy
-	selection       compute.SelectionOptions
-	memory_config   MemoryPlannerConfig
+	fp_mode           kernels.FpMode
+	nan_policy        kernels.NanPolicy
+	fusion_policy     FusionPolicy
+	transfer_policy   compute.TransferPolicy
+	selection         compute.SelectionOptions
+	memory_config     MemoryPlannerConfig
+	scheduling_policy SchedulingPolicy = .min_id_topological
 }
 
 // validate verifies that all policies and MemoryPlannerConfig in c are explicitly set and valid.
 pub fn (c CompileConfig) validate() ! {
 	if c.fp_mode == .unset || c.nan_policy == .unset || c.fusion_policy == .unset
-		|| c.transfer_policy == .unset {
+		|| c.transfer_policy == .unset || c.scheduling_policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset policy in CompileConfig')
 	}
 	c.selection.validate() or {
@@ -82,6 +84,7 @@ pub struct ExecutionPlan {
 	fp_mode              kernels.FpMode
 	nan_policy           kernels.NanPolicy
 	fusion_policy        FusionPolicy
+	sched_policy         SchedulingPolicy
 	fused_count          int
 	eliminated_count     int
 	transfer_count       int
@@ -519,14 +522,29 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 		}
 	}
 
+	mut exec_order := []int{len: n, cap: n}
+	defer {
+		unsafe { exec_order.free() }
+	}
+	mut exec_count := 0
+	if cfg.scheduling_policy == .min_peak_memory {
+		exec_count = schedule_nodes_into(wnodes, eliminated, .min_peak_memory, cfg.memory_config.alignment, mut
+			exec_order)!
+	} else {
+		for nid in order {
+			if !eliminated[nid] {
+				exec_order[exec_count] = nid
+				exec_count++
+			}
+		}
+	}
+
 	mut next_node_id := n
 	mut transfer_count := 0
 	mut est_total_ns := u64(0)
 
-	for nid in order {
-		if eliminated[nid] {
-			continue
-		}
+	for ei := 0; ei < exec_count; ei++ {
+		nid := exec_order[ei]
 		u := wnodes[nid]
 		if u.op == .input {
 			placed_dev[nid] = u.device
@@ -813,6 +831,7 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 		fp_mode:              cfg.fp_mode
 		nan_policy:           cfg.nan_policy
 		fusion_policy:        cfg.fusion_policy
+		sched_policy:         cfg.scheduling_policy
 		fused_count:          fused_count
 		eliminated_count:     eliminated_count
 		transfer_count:       transfer_count
@@ -908,6 +927,14 @@ pub fn (p &ExecutionPlan) memory_plan_non_overlapping() bool {
 // is_cpu_executable reports whether every step in p targets host CPU and can run via execute_f64.
 pub fn (p &ExecutionPlan) is_cpu_executable() bool {
 	return p.initialized && p.cpu_executable
+}
+
+// scheduling_policy returns the SchedulingPolicy used when compiling p (.unset if uninitialized).
+pub fn (p &ExecutionPlan) scheduling_policy() SchedulingPolicy {
+	if !p.initialized {
+		return .unset
+	}
+	return p.sched_policy
 }
 
 @[noinline]
