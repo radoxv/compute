@@ -13,7 +13,7 @@ import memory
 import tensor
 
 // version is the current library release version matching v.mod.
-pub const version = '0.2.0'
+pub const version = '0.2.1'
 
 // max_devices is the maximum capacity permitted for a DeviceRegistry.
 pub const max_devices = 64

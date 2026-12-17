@@ -44,7 +44,7 @@ translated into this range and the caught `IError` is freed via
 
 ## Constants, Capability Bits, and Policies
 
-- `pub const version = '0.2.0'`
+- `pub const version = '0.2.1'`
 - `pub const max_devices = 64`
 - `pub const max_transfer_alignment = memory.max_alignment`
 - Capability bitmasks (`u64`):
