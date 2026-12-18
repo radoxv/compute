@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/compute` are documented in this file.
 
+## [Unreleased]
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
+
 ## 0.2.1
 - Harden `compute` (`buffer.v`, `backend.v`, `cost.v`, `compute_backend_abi.h`):
   - Check cumulative `allocated_bytes` for `u64` overflow in `DeviceContext.allocate_aligned` (`err_overflow`).
