@@ -1,32 +1,13 @@
-# Evidence and Reproducibility
+# Evidence & Reproducibility — `radoxv/compute`
 
-`tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per
-invocation after verifying the CLI digest and vendored bridge checksums.
-Resolved views, the mutant plan, proof shards, native output, toolchain/commit
-metadata, and exit code remain retained on success or failure. Never mix shards
-across invocations or reuse stale evidence from earlier commits.
+## Local & CI Evidence
 
-For authenticated DRIFT CLI installation, verify the upstream release signature
-and trust root, then write the verified **executable** SHA-256 as one hex digest
-in `tools/drift/cli.sha256`. This digest is platform-specific; never derive it
-from an unverified download.
+- `tools/drift/run-drift.sh` allocates a fresh `.drift-work/run.*` directory per invocation with resolved contract views, observation shards, toolchain metadata, commit SHA, and exit status.
+- Never mix or reuse stale shards across commits or fabricate observations.
+- Verify vendored bridge integrity via `make bridge-provenance` (`sha256sum -c tools/drift/bridges/drift_v/PROVENANCE.sha256`).
+- Run the repository verification targets (`make check` or individual `make` gates) and attach the current HEAD output to PRs and release handoffs.
 
-`bash tools/drift/run-drift.sh pilot` runs the local gate;
-`bash tools/drift/run-drift.sh release` requests the explicit upstream release
-phase. Neither establishes trusted workflow provenance or independently
-observed acceptance by itself. Missing required evidence is a blocker, never a
-waiver.
+## Claim Integrity
 
-## Current Contract Status
-
-`.drift/config.toml` and all 5 contracts in `.drift/contracts/compute-*.toml`
-(58 cases total) are schema `0.3`, run against the vendored MIT V bridge in
-`tools/drift/bridges/drift_v/` (`make bridge-provenance`):
-- 3 unchanged contracts (`compute-device-cost`, `compute-buffer-fence`,
-  `compute-plan-graph`) remain owner-approved and green.
-- 2 updated contracts (`compute-plan-memory-cache`, `compute-plan-exec`) have
-  all 25 cases verified locally with 0 survived contract mutants, and fail
-  `make drift-check` / `make drift-gate` solely on `DR-E601 APPROVAL_STALE`
-  pending explicit owner re-approval for `v0.2.0` (gate is not green until
-  re-approved). Protected upstream CI workflows and owner-authenticated CLI
-  digests (`tools/drift/cli.sha256`) remain governed by `docs/governance.md`.
+- Passing checks prove only the exercised cases, fixtures, and platforms; missing evidence is a blocker, not a waiver.
+- Release closeout and scoped completion claims should be verified against current HEAD Git, CI, and DRIFT receipts (for example with [Assertide](https://github.com/rad-ox/assertide), which carries no approval authority).
