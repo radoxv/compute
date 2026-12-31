@@ -317,13 +317,7 @@ fn is_step_broadcast(wnodes []GraphNode, u GraphNode) bool {
 	}
 }
 
-// compile compiles graph against candidate profiles, populating cache and returning a reusable ExecutionPlan.
-pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan {
-	graph.validate()!
-	cfg.validate()!
-	if !cache.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized kernel cache')
-	}
+fn validate_candidate_profiles(profiles []compute.DeviceCostProfile) ! {
 	if profiles.len == 0 {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'empty candidate profile list')
 	}
@@ -336,17 +330,10 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			}
 		}
 	}
+}
 
-	order := topological_order(graph)!
-	defer {
-		unsafe { order.free() }
-	}
-	n := graph.nodes.len
-	mut use_count := []int{len: n, cap: n, init: 0}
-	defer {
-		unsafe { use_count.free() }
-	}
-	for u in graph.nodes {
+fn count_graph_uses(nodes []GraphNode, mut use_count []int) {
+	for u in nodes {
 		if u.op == .input {
 			continue
 		}
@@ -360,171 +347,123 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			use_count[u.in2]++
 		}
 	}
+}
 
-	mut wnodes := []GraphNode{len: n, cap: n}
-	defer {
-		unsafe { wnodes.free() }
+fn fuse_scale_add(u GraphNode, producer GraphNode, other GraphNode, use_count []int, mut wnodes []GraphNode, mut eliminated []bool) bool {
+	if eliminated[producer.id] || producer.op != .scale || producer.is_output
+		|| use_count[producer.id] != 1 || !producer.shape.equals(other.shape)
+		|| !producer.shape.equals(u.shape) {
+		return false
 	}
-	for i := 0; i < n; i++ {
-		wnodes[i] = graph.nodes[i]
+	wnodes[u.id] = GraphNode{
+		id:           u.id
+		op:           .fused_scale_add
+		shape:        u.shape
+		dtype:        u.dtype
+		order:        u.order
+		device:       u.device
+		input_count:  2
+		in0:          producer.in0
+		in1:          other.id
+		in2:          -1
+		scalar_f64:   producer.scalar_f64
+		is_output:    u.is_output
+		payload_size: u.payload_size
 	}
-	mut eliminated := []bool{len: n, cap: n, init: false}
-	defer {
-		unsafe { eliminated.free() }
-	}
+	eliminated[producer.id] = true
+	return true
+}
 
+fn fuse_matmul_add(u GraphNode, producer GraphNode, other GraphNode, use_count []int, mut wnodes []GraphNode, mut eliminated []bool) bool {
+	if eliminated[producer.id] || producer.op != .matmul || producer.is_output
+		|| use_count[producer.id] != 1 || !producer.shape.equals(u.shape)
+		|| !is_valid_matmul_bias(producer.shape, other.shape) {
+		return false
+	}
+	wnodes[u.id] = GraphNode{
+		id:           u.id
+		op:           .fused_matmul_add
+		shape:        u.shape
+		dtype:        u.dtype
+		order:        u.order
+		device:       u.device
+		input_count:  3
+		in0:          producer.in0
+		in1:          producer.in1
+		in2:          other.id
+		scalar_f64:   0.0
+		is_output:    u.is_output
+		payload_size: u.payload_size
+	}
+	eliminated[producer.id] = true
+	return true
+}
+
+fn fuse_plan_nodes(order []int, use_count []int, policy FusionPolicy, mut wnodes []GraphNode, mut eliminated []bool) int {
+	if policy == .none {
+		return 0
+	}
 	mut fused_count := 0
-	mut eliminated_count := 0
-	if cfg.fusion_policy != .none {
-		for nid in order {
-			u := wnodes[nid]
-			if u.op != .add || u.dtype != .f64 {
-				continue
-			}
-			lhs := wnodes[u.in0]
-			rhs := wnodes[u.in1]
-			if !eliminated[lhs.id] && lhs.op == .scale && !lhs.is_output && use_count[lhs.id] == 1
-				&& lhs.shape.equals(rhs.shape) && lhs.shape.equals(u.shape) {
-				wnodes[nid] = GraphNode{
-					id:           u.id
-					op:           .fused_scale_add
-					shape:        u.shape
-					dtype:        u.dtype
-					order:        u.order
-					device:       u.device
-					input_count:  2
-					in0:          lhs.in0
-					in1:          rhs.id
-					in2:          -1
-					scalar_f64:   lhs.scalar_f64
-					is_output:    u.is_output
-					payload_size: u.payload_size
-				}
-				eliminated[lhs.id] = true
-				fused_count++
-				eliminated_count++
-				continue
-			}
-			if !eliminated[rhs.id] && rhs.op == .scale && !rhs.is_output && use_count[rhs.id] == 1
-				&& rhs.shape.equals(lhs.shape) && rhs.shape.equals(u.shape) {
-				wnodes[nid] = GraphNode{
-					id:           u.id
-					op:           .fused_scale_add
-					shape:        u.shape
-					dtype:        u.dtype
-					order:        u.order
-					device:       u.device
-					input_count:  2
-					in0:          rhs.in0
-					in1:          lhs.id
-					in2:          -1
-					scalar_f64:   rhs.scalar_f64
-					is_output:    u.is_output
-					payload_size: u.payload_size
-				}
-				eliminated[rhs.id] = true
-				fused_count++
-				eliminated_count++
-				continue
-			}
-			if !eliminated[lhs.id] && lhs.op == .matmul && !lhs.is_output
-				&& use_count[lhs.id] == 1 && lhs.shape.equals(u.shape)
-				&& is_valid_matmul_bias(lhs.shape, rhs.shape) {
-				wnodes[nid] = GraphNode{
-					id:           u.id
-					op:           .fused_matmul_add
-					shape:        u.shape
-					dtype:        u.dtype
-					order:        u.order
-					device:       u.device
-					input_count:  3
-					in0:          lhs.in0
-					in1:          lhs.in1
-					in2:          rhs.id
-					scalar_f64:   0.0
-					is_output:    u.is_output
-					payload_size: u.payload_size
-				}
-				eliminated[lhs.id] = true
-				fused_count++
-				eliminated_count++
-				continue
-			}
-			if !eliminated[rhs.id] && rhs.op == .matmul && !rhs.is_output
-				&& use_count[rhs.id] == 1 && rhs.shape.equals(u.shape)
-				&& is_valid_matmul_bias(rhs.shape, lhs.shape) {
-				wnodes[nid] = GraphNode{
-					id:           u.id
-					op:           .fused_matmul_add
-					shape:        u.shape
-					dtype:        u.dtype
-					order:        u.order
-					device:       u.device
-					input_count:  3
-					in0:          rhs.in0
-					in1:          rhs.in1
-					in2:          lhs.id
-					scalar_f64:   0.0
-					is_output:    u.is_output
-					payload_size: u.payload_size
-				}
-				eliminated[rhs.id] = true
-				fused_count++
-				eliminated_count++
-				continue
-			}
+	for nid in order {
+		u := wnodes[nid]
+		if u.op != .add || u.dtype != .f64 {
+			continue
+		}
+		lhs := wnodes[u.in0]
+		rhs := wnodes[u.in1]
+		if fuse_scale_add(u, lhs, rhs, use_count, mut wnodes, mut eliminated)
+			|| fuse_scale_add(u, rhs, lhs, use_count, mut wnodes, mut eliminated)
+			|| fuse_matmul_add(u, lhs, rhs, use_count, mut wnodes, mut eliminated)
+			|| fuse_matmul_add(u, rhs, lhs, use_count, mut wnodes, mut eliminated) {
+			fused_count++
 		}
 	}
+	return fused_count
+}
 
-	mut placed_dev := []tensor.Device{len: n, cap: n}
-	defer {
-		unsafe { placed_dev.free() }
-	}
+struct CompileSteps {
+mut:
+	placed_dev     []tensor.Device
+	xfer_cache     []TransferEntry
+	steps          []PlanStep
+	step_sigs      []KernelSignature
+	step_has_sig   []bool
+	next_node_id   int
+	transfer_count int
+	est_total_ns   u64
+}
+
+fn new_compile_steps(n int) CompileSteps {
+	placed_dev := []tensor.Device{len: n, cap: n}
 	xfer_cap := if n > 0 { n * 3 } else { 1 }
-	mut xfer_cache := []TransferEntry{cap: xfer_cap}
-	defer {
-		unsafe { xfer_cache.free() }
-	}
-
-	mut ok := false
+	xfer_cache := []TransferEntry{cap: xfer_cap}
 	steps_cap := if n > 0 { n * 4 } else { 1 }
-	mut steps := []PlanStep{cap: steps_cap}
-	defer {
-		if !ok {
-			unsafe { steps.free() }
-		}
+	steps := []PlanStep{cap: steps_cap}
+	step_sigs := []KernelSignature{cap: steps_cap}
+	step_has_sig := []bool{cap: steps_cap}
+	return CompileSteps{
+		placed_dev:   placed_dev
+		xfer_cache:   xfer_cache
+		steps:        steps
+		step_sigs:    step_sigs
+		step_has_sig: step_has_sig
+		next_node_id: n
 	}
-	mut step_sigs := []KernelSignature{cap: steps_cap}
-	defer {
-		unsafe { step_sigs.free() }
-	}
-	mut step_has_sig := []bool{cap: steps_cap}
-	defer {
-		unsafe { step_has_sig.free() }
-	}
-	mut inputs_b := []BindingSpec{cap: graph.input_ids.len}
-	defer {
-		if !ok {
-			unsafe { inputs_b.free() }
-		}
-	}
-	mut outputs_b := []BindingSpec{cap: graph.output_ids.len}
-	defer {
-		if !ok {
-			unsafe { outputs_b.free() }
-		}
-	}
-	mut node_steps := []int{len: n, cap: n, init: -1}
-	defer {
-		if !ok {
-			unsafe { node_steps.free() }
-		}
-	}
+}
 
-	mut exec_order := []int{len: n, cap: n}
-	defer {
-		unsafe { exec_order.free() }
+fn (mut build CompileSteps) release_scratch(keep_steps bool) {
+	unsafe {
+		build.step_has_sig.free()
+		build.step_sigs.free()
+		if !keep_steps {
+			build.steps.free()
+		}
+		build.xfer_cache.free()
+		build.placed_dev.free()
 	}
+}
+
+fn schedule_compile_nodes(wnodes []GraphNode, eliminated []bool, order []int, cfg CompileConfig, mut exec_order []int) !int {
 	mut exec_count := 0
 	if cfg.scheduling_policy == .min_peak_memory {
 		exec_count = schedule_nodes_into(wnodes, eliminated, .min_peak_memory, cfg.memory_config.alignment, mut
@@ -537,23 +476,81 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			}
 		}
 	}
+	return exec_count
+}
 
-	mut next_node_id := n
-	mut transfer_count := 0
-	mut est_total_ns := u64(0)
+fn resolve_compile_inputs(wnodes []GraphNode, u GraphNode, chosen_dev tensor.Device, policy compute.TransferPolicy, mut build CompileSteps) !(int, int, int) {
+	mut final_in0 := u.in0
+	mut final_in1 := u.in1
+	mut final_in2 := u.in2
+	op_ids := [u.in0, u.in1, u.in2]!
+	for oi := 0; oi < u.input_count; oi++ {
+		src_id := op_ids[oi]
+		if !build.placed_dev[src_id].equals(chosen_dev) {
+			if policy == .forbid_implicit {
+				return errors.new_literal(err_device_mismatch, .invalid_input, 'cross-device edge forbidden under TransferPolicy.forbid_implicit')
+			}
+			mut found_xid := -1
+			for xe in build.xfer_cache {
+				if xe.src_id == src_id && xe.dev.equals(chosen_dev) {
+					found_xid = xe.xfer_id
+					break
+				}
+			}
+			if found_xid < 0 {
+				found_xid = build.next_node_id
+				build.next_node_id++
+				src_node := wnodes[src_id]
+				build.steps << PlanStep{
+					step_index:  build.steps.len
+					node_id:     found_xid
+					op:          .transfer
+					device:      chosen_dev
+					shape:       src_node.shape
+					dtype:       src_node.dtype
+					order:       src_node.order
+					input_count: 1
+					in0:         src_id
+					in1:         -1
+					in2:         -1
+					scalar_f64:  0.0
+					is_fused:    false
+				}
+				build.step_sigs << KernelSignature{}
+				build.step_has_sig << false
+				build.transfer_count++
+				build.xfer_cache << TransferEntry{
+					src_id:  src_id
+					dev:     chosen_dev
+					xfer_id: found_xid
+				}
+			}
+			if oi == 0 {
+				final_in0 = found_xid
+			} else if oi == 1 {
+				final_in1 = found_xid
+			} else {
+				final_in2 = found_xid
+			}
+		}
+	}
 
+	return final_in0, final_in1, final_in2
+}
+
+fn place_compile_steps(wnodes []GraphNode, exec_order []int, exec_count int, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut build CompileSteps, mut node_steps []int) ! {
 	for ei := 0; ei < exec_count; ei++ {
 		nid := exec_order[ei]
 		u := wnodes[nid]
 		if u.op == .input {
-			placed_dev[nid] = u.device
+			build.placed_dev[nid] = u.device
 			continue
 		}
 		if u.op == .transfer {
-			placed_dev[nid] = u.device
-			node_steps[nid] = steps.len
-			steps << PlanStep{
-				step_index:  steps.len
+			build.placed_dev[nid] = u.device
+			node_steps[nid] = build.steps.len
+			build.steps << PlanStep{
+				step_index:  build.steps.len
 				node_id:     nid
 				op:          .transfer
 				device:      u.device
@@ -567,74 +564,21 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 				scalar_f64:  0.0
 				is_fused:    false
 			}
-			step_sigs << KernelSignature{}
-			step_has_sig << false
-			transfer_count++
+			build.step_sigs << KernelSignature{}
+			build.step_has_sig << false
+			build.transfer_count++
 			continue
 		}
 
-		workload := build_workload_for_node(wnodes, placed_dev, u)!
+		workload := build_workload_for_node(wnodes, build.placed_dev, u)!
 		dec := compute.select_device(profiles, workload, cfg.selection) or {
 			return translate_compute_err(err)
 		}
 		chosen_dev := dec.chosen_device
 		chosen_prof := profiles[dec.chosen_index]
-		placed_dev[nid] = chosen_dev
+		build.placed_dev[nid] = chosen_dev
 
-		mut final_in0 := u.in0
-		mut final_in1 := u.in1
-		mut final_in2 := u.in2
-		op_ids := [u.in0, u.in1, u.in2]!
-		for oi := 0; oi < u.input_count; oi++ {
-			src_id := op_ids[oi]
-			if !placed_dev[src_id].equals(chosen_dev) {
-				if cfg.transfer_policy == .forbid_implicit {
-					return errors.new_literal(err_device_mismatch, .invalid_input, 'cross-device edge forbidden under TransferPolicy.forbid_implicit')
-				}
-				mut found_xid := -1
-				for xe in xfer_cache {
-					if xe.src_id == src_id && xe.dev.equals(chosen_dev) {
-						found_xid = xe.xfer_id
-						break
-					}
-				}
-				if found_xid < 0 {
-					found_xid = next_node_id
-					next_node_id++
-					src_node := wnodes[src_id]
-					steps << PlanStep{
-						step_index:  steps.len
-						node_id:     found_xid
-						op:          .transfer
-						device:      chosen_dev
-						shape:       src_node.shape
-						dtype:       src_node.dtype
-						order:       src_node.order
-						input_count: 1
-						in0:         src_id
-						in1:         -1
-						in2:         -1
-						scalar_f64:  0.0
-						is_fused:    false
-					}
-					step_sigs << KernelSignature{}
-					step_has_sig << false
-					transfer_count++
-					xfer_cache << TransferEntry{
-						src_id:  src_id
-						dev:     chosen_dev
-						xfer_id: found_xid
-					}
-				}
-				if oi == 0 {
-					final_in0 = found_xid
-				} else if oi == 1 {
-					final_in1 = found_xid
-				} else {
-					final_in2 = found_xid
-				}
-			}
-		}
+		final_in0, final_in1, final_in2 := resolve_compile_inputs(wnodes, u, chosen_dev, cfg.transfer_policy, mut build)!
 
 		desc := chosen_prof.descriptor()
 		backend := if chosen_dev.is_cpu() {
@@ -658,11 +602,11 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			simd_compiled: desc.simd_compiled()
 		}
 		sig.validate()!
-		est_total_ns = checked_add_u64(est_total_ns, dec.estimate.total_time_ns)!
+		build.est_total_ns = checked_add_u64(build.est_total_ns, dec.estimate.total_time_ns)!
 		is_fused := (u.op == .fused_scale_add || u.op == .fused_matmul_add)
-		node_steps[nid] = steps.len
-		steps << PlanStep{
-			step_index:   steps.len
+		node_steps[nid] = build.steps.len
+		build.steps << PlanStep{
+			step_index:   build.steps.len
 			node_id:      nid
 			op:           u.op
 			device:       chosen_dev
@@ -678,24 +622,19 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			kernel_hash:  0
 			is_fused:     is_fused
 		}
-		step_sigs << sig
-		step_has_sig << true
+		build.step_sigs << sig
+		build.step_has_sig << true
 	}
+}
 
-	// Build MemoryPlan over final post-fusion, post-transfer steps BEFORE touching cache.
-	mut assignments := []BufferAssignment{len: steps.len, cap: steps.len}
-	defer {
-		if !ok {
-			unsafe { assignments.free() }
-		}
-	}
+fn assign_compile_workspace(wnodes []GraphNode, steps []PlanStep, cfg MemoryPlannerConfig, mut assignments []BufferAssignment) !(u64, u64) {
 	for si := 0; si < steps.len; si++ {
 		st := steps[si]
 		psize := checked_payload_size(st.shape, st.dtype)!
 		mut aligned_sz := u64(0)
 		mut is_ws := false
 		if psize > 0 {
-			aligned_sz = memory.align_up(psize, cfg.memory_config.alignment) or {
+			aligned_sz = memory.align_up(psize, cfg.alignment) or {
 				errors.destroy_error(err)
 				return errors.new_literal(err_overflow, .invalid_input, 'aligned step size overflow')
 			}
@@ -726,13 +665,13 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			is_workspace: is_ws
 		}
 	}
+	return assign_workspace_offsets(mut assignments, cfg)
+}
 
-	peak, unopt := assign_workspace_offsets(mut assignments, cfg.memory_config)!
-
-	// Preflight cache capacity under .reject_full before mutating cache.
+fn preflight_compile_cache(step_sigs []KernelSignature, step_has_sig []bool, cache &KernelCache) ! {
 	if cache.eviction == .reject_full {
 		mut distinct_missing := 0
-		for si := 0; si < steps.len; si++ {
+		for si := 0; si < step_sigs.len; si++ {
 			if !step_has_sig[si] {
 				continue
 			}
@@ -752,8 +691,9 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'kernel cache capacity exceeded under reject_full policy')
 		}
 	}
+}
 
-	start_stats := cache.stats()
+fn finalize_compile_steps(step_sigs []KernelSignature, step_has_sig []bool, assignments []BufferAssignment, mut steps []PlanStep, mut cache KernelCache) ! {
 	for si := 0; si < steps.len; si++ {
 		st := steps[si]
 		mut khash := u64(0)
@@ -781,7 +721,9 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			is_fused:        st.is_fused
 		}
 	}
+}
 
+fn build_compile_bindings(graph &ComputeGraph, wnodes []GraphNode, placed_dev []tensor.Device, steps []PlanStep, mut inputs_b []BindingSpec, mut outputs_b []BindingSpec) bool {
 	mut cpu_exec := true
 	for iid in graph.input_ids {
 		nd := wnodes[iid]
@@ -816,6 +758,87 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 			break
 		}
 	}
+	return cpu_exec
+}
+
+// compile compiles graph against candidate profiles, populating cache and returning a reusable ExecutionPlan.
+pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg CompileConfig, mut cache KernelCache) !ExecutionPlan {
+	graph.validate()!
+	cfg.validate()!
+	if !cache.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized kernel cache')
+	}
+	validate_candidate_profiles(profiles)!
+
+	order := topological_order(graph)!
+	defer {
+		unsafe { order.free() }
+	}
+	n := graph.nodes.len
+	mut use_count := []int{len: n, cap: n, init: 0}
+	defer {
+		unsafe { use_count.free() }
+	}
+	count_graph_uses(graph.nodes, mut use_count)
+
+	mut wnodes := []GraphNode{len: n, cap: n}
+	defer {
+		unsafe { wnodes.free() }
+	}
+	for i := 0; i < n; i++ {
+		wnodes[i] = graph.nodes[i]
+	}
+	mut eliminated := []bool{len: n, cap: n, init: false}
+	defer {
+		unsafe { eliminated.free() }
+	}
+
+	fused_count := fuse_plan_nodes(order, use_count, cfg.fusion_policy, mut wnodes, mut eliminated)
+
+	mut build := new_compile_steps(n)
+	mut ok := false
+	defer {
+		build.release_scratch(ok)
+	}
+	mut inputs_b := []BindingSpec{cap: graph.input_ids.len}
+	defer {
+		if !ok {
+			unsafe { inputs_b.free() }
+		}
+	}
+	mut outputs_b := []BindingSpec{cap: graph.output_ids.len}
+	defer {
+		if !ok {
+			unsafe { outputs_b.free() }
+		}
+	}
+	mut node_steps := []int{len: n, cap: n, init: -1}
+	defer {
+		if !ok {
+			unsafe { node_steps.free() }
+		}
+	}
+
+	mut exec_order := []int{len: n, cap: n}
+	defer {
+		unsafe { exec_order.free() }
+	}
+	exec_count := schedule_compile_nodes(wnodes, eliminated, order, cfg, mut exec_order)!
+	place_compile_steps(wnodes, exec_order, exec_count, profiles, cfg, mut build, mut node_steps)!
+
+	// Build MemoryPlan over final post-fusion, post-transfer steps before touching cache.
+	mut assignments := []BufferAssignment{len: build.steps.len, cap: build.steps.len}
+	defer {
+		if !ok {
+			unsafe { assignments.free() }
+		}
+	}
+	peak, unopt := assign_compile_workspace(wnodes, build.steps, cfg.memory_config, mut assignments)!
+
+	preflight_compile_cache(build.step_sigs, build.step_has_sig, &cache)!
+	start_stats := cache.stats()
+	finalize_compile_steps(build.step_sigs, build.step_has_sig, assignments, mut build.steps, mut cache)!
+	cpu_exec := build_compile_bindings(graph, wnodes, build.placed_dev, build.steps, mut inputs_b, mut outputs_b)
 
 	end_stats := cache.stats()
 	mem_plan := MemoryPlan{
@@ -832,14 +855,14 @@ pub fn compile(graph &ComputeGraph, profiles []compute.DeviceCostProfile, cfg Co
 		fusion_policy:        cfg.fusion_policy
 		sched_policy:         cfg.scheduling_policy
 		fused_count:          fused_count
-		eliminated_count:     eliminated_count
-		transfer_count:       transfer_count
-		est_total_ns:         est_total_ns
+		eliminated_count:     fused_count
+		transfer_count:       build.transfer_count
+		est_total_ns:         build.est_total_ns
 		cpu_executable:       cpu_exec
 		compile_cache_hits:   end_stats.hits - start_stats.hits
 		compile_cache_misses: end_stats.misses - start_stats.misses
 		initialized:          true
-		steps:                steps
+		steps:                build.steps
 		mem_plan:             mem_plan
 		inputs:               inputs_b
 		outputs:              outputs_b
