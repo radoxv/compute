@@ -4,6 +4,7 @@ All notable changes to `radoxv/compute` are documented in this file.
 
 ## [Unreleased]
 
+- Adopt vlint 0.5.4 and DRIFT 0.19.0, and use stack scratch for small graph schedules and one atomic workspace for larger ones.
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 
 ## 0.2.1
