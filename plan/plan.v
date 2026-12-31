@@ -406,6 +406,16 @@ fn mem_delta_better(freed u64, alloc u64, id int, best_freed u64, best_alloc u64
 	return id < best_id
 }
 
+struct ScheduleSlot {
+mut:
+	indegree int
+	uses     int
+	bytes    u64
+	head     int
+	next     [3]int
+	order    int
+}
+
 fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPolicy, align u64, mut dst []int) !int {
 	if policy == .unset {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'unset scheduling policy')
@@ -419,65 +429,58 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 		return errors.new_literal(err_invalid_input, .invalid_input, 'eliminated mask length mismatch')
 	}
 
-	mut surviving := 0
-	mut total_edges := 0
-	mut out_deg := []int{len: n, cap: n, init: 0}
-	defer {
-		unsafe { out_deg.free() }
+	mut stack := [32]ScheduleSlot{}
+	if n <= stack.len {
+		// Borrow the stack storage explicitly: passing the fixed array as mut
+		// makes V 0.5.3 promote it to the heap.
+		mut scratch := []ScheduleSlot{}
+		unsafe {
+			scratch.data = voidptr(stack)
+			scratch.len = n
+			scratch.cap = n
+			scratch.flags = .nofree | .nogrow
+		}
+		return schedule_with_scratch(nodes, eliminated, policy, align, mut scratch, mut dst)
 	}
-	mut indeg := []int{len: n, cap: n, init: 0}
+	// vlint:allow(mem-into-direct-alloc): Unbounded graph-sized workspace stages the order until cycle and overflow checks succeed.
+	mut scratch := []ScheduleSlot{len: n}
 	defer {
-		unsafe { indeg.free() }
+		unsafe { scratch.free() }
 	}
-	mut rem_uses := []int{len: n, cap: n, init: 0}
-	defer {
-		unsafe { rem_uses.free() }
-	}
-	mut alloc_sz := []u64{len: n, cap: n, init: 0}
-	defer {
-		unsafe { alloc_sz.free() }
-	}
+	return schedule_with_scratch(nodes, eliminated, policy, align, mut scratch, mut dst)
+}
 
+fn schedule_with_scratch(nodes []GraphNode, eliminated []bool, policy SchedulingPolicy, align u64, mut scratch []ScheduleSlot, mut dst []int) !int {
+	n := nodes.len
+	has_elim := eliminated.len > 0
+	mut surviving := 0
 	for i := 0; i < n; i++ {
 		if has_elim && eliminated[i] {
 			continue
 		}
 		surviving++
 		nd := nodes[i]
-		indeg[i] = nd.input_count
+		scratch[i].indegree = nd.input_count
 		if policy == .min_peak_memory && nd.op != .input && nd.payload_size > 0 {
 			if align <= 1 {
-				alloc_sz[i] = nd.payload_size
+				scratch[i].bytes = nd.payload_size
 			} else {
-				alloc_sz[i] = memory.align_up(nd.payload_size, align) or {
+				scratch[i].bytes = memory.align_up(nd.payload_size, align) or {
 					errors.destroy_error(err)
 					return errors.new_literal(err_overflow, .invalid_input, 'aligned size overflow')
 				}
 			}
 		}
-		if nd.input_count >= 1 {
-			if nd.in0 < 0 || nd.in0 >= n || (has_elim && eliminated[nd.in0]) {
+		inputs := [nd.in0, nd.in1, nd.in2]!
+		for k := 0; k < inputs.len && k < nd.input_count; k++ {
+			id := inputs[k]
+			if id < 0 || id >= n || (has_elim && eliminated[id]) {
 				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
 			}
-			out_deg[nd.in0]++
-			rem_uses[nd.in0]++
-			total_edges++
-		}
-		if nd.input_count >= 2 {
-			if nd.in1 < 0 || nd.in1 >= n || (has_elim && eliminated[nd.in1]) {
-				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
-			}
-			out_deg[nd.in1]++
-			rem_uses[nd.in1]++
-			total_edges++
-		}
-		if nd.input_count >= 3 {
-			if nd.in2 < 0 || nd.in2 >= n || (has_elim && eliminated[nd.in2]) {
-				return errors.new_literal(err_invalid_node, .invalid_input, 'input node ID out of range')
-			}
-			out_deg[nd.in2]++
-			rem_uses[nd.in2]++
-			total_edges++
+			scratch[id].uses++
+			// Each incoming edge is stored in its child; zero terminates the list.
+			scratch[i].next[k] = scratch[id].head
+			scratch[id].head = 3 * i + k + 1
 		}
 	}
 
@@ -488,69 +491,25 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 		return errors.new_literal(err_invalid_input, .invalid_input, 'destination slice too small for topological order')
 	}
 
-	mut head := []int{len: n + 1, cap: n + 1, init: 0}
-	defer {
-		unsafe { head.free() }
-	}
+	// The ready set grows from the front; the staged order grows from the back.
+	mut ready := 0
 	for i := 0; i < n; i++ {
-		head[i + 1] = head[i] + out_deg[i]
-	}
-	edge_cap := if total_edges > 0 { total_edges } else { 1 }
-	mut edges := []int{len: total_edges, cap: edge_cap, init: 0}
-	defer {
-		unsafe { edges.free() }
-	}
-	mut cur_pos := []int{len: n, cap: n, init: 0}
-	defer {
-		unsafe { cur_pos.free() }
-	}
-	for i := 0; i < n; i++ {
-		cur_pos[i] = head[i]
-	}
-	for i := 0; i < n; i++ {
-		if has_elim && eliminated[i] {
-			continue
+		if (!has_elim || !eliminated[i]) && scratch[i].indegree == 0 {
+			scratch[ready].order = i
+			ready++
 		}
-		nd := nodes[i]
-		if nd.input_count >= 1 {
-			edges[cur_pos[nd.in0]] = i
-			cur_pos[nd.in0]++
-		}
-		if nd.input_count >= 2 {
-			edges[cur_pos[nd.in1]] = i
-			cur_pos[nd.in1]++
-		}
-		if nd.input_count >= 3 {
-			edges[cur_pos[nd.in2]] = i
-			cur_pos[nd.in2]++
-		}
-	}
-
-	mut ready := []int{cap: surviving}
-	defer {
-		unsafe { ready.free() }
-	}
-	for i := 0; i < n; i++ {
-		if (!has_elim || !eliminated[i]) && indeg[i] == 0 {
-			ready << i
-		}
-	}
-
-	mut staged := []int{len: surviving, cap: surviving}
-	defer {
-		unsafe { staged.free() }
 	}
 
 	mut count := 0
 	for count < surviving {
-		if ready.len == 0 {
+		if ready == 0 {
 			return errors.new_literal(err_cycle_detected, .conflict, 'cycle detected in compute graph')
 		}
 		mut best_pos := 0
 		mut best_id := -1
 		if policy == .min_id_topological {
-			for rpos := 0; rpos < ready.len; rpos++ {
-				id := ready[rpos]
+			for rpos := 0; rpos < ready; rpos++ {
+				id := scratch[rpos].order
 				if best_id < 0 || id < best_id {
 					best_id = id
 					best_pos = rpos
@@ -560,11 +519,11 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 			mut best_alloc := u64(0)
 			mut best_freed := u64(0)
 			mut best_is_input := false
-			for rpos := 0; rpos < ready.len; rpos++ {
-				id := ready[rpos]
+			for rpos := 0; rpos < ready; rpos++ {
+				id := scratch[rpos].order
 				nd := nodes[id]
 				is_inp := nd.op == .input
-				al := alloc_sz[id]
+				al := scratch[id].bytes
 				mut fr := u64(0)
 				if !is_inp {
 					i0 := if nd.input_count >= 1 { nd.in0 } else { -1 }
@@ -578,8 +537,8 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 						if i2 == i0 {
 							c0++
 						}
-						if rem_uses[i0] == c0 {
-							fr = checked_add_u64(fr, alloc_sz[i0])!
+						if scratch[i0].uses == c0 {
+							fr = checked_add_u64(fr, scratch[i0].bytes)!
 						}
 					}
 					if i1 >= 0 && i1 != i0 && nodes[i1].op != .input && !nodes[i1].is_output {
@@ -587,14 +546,14 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 						if i2 == i1 {
 							c1++
 						}
-						if rem_uses[i1] == c1 {
-							fr = checked_add_u64(fr, alloc_sz[i1])!
+						if scratch[i1].uses == c1 {
+							fr = checked_add_u64(fr, scratch[i1].bytes)!
 						}
 					}
 					if i2 >= 0 && i2 != i0 && i2 != i1 && nodes[i2].op != .input
 						&& !nodes[i2].is_output {
-						if rem_uses[i2] == 1 {
-							fr = checked_add_u64(fr, alloc_sz[i2])!
+						if scratch[i2].uses == 1 {
+							fr = checked_add_u64(fr, scratch[i2].bytes)!
 						}
 					}
 				}
@@ -618,31 +577,29 @@ fn schedule_nodes_into(nodes []GraphNode, eliminated []bool, policy SchedulingPo
 			}
 		}
 
-		ready[best_pos] = ready[ready.len - 1]
-		ready.trim(ready.len - 1)
-		staged[count] = best_id
+		ready--
+		scratch[best_pos].order = scratch[ready].order
+		scratch[surviving - count - 1].order = best_id
 		count++
 
 		picked := nodes[best_id]
-		if picked.input_count >= 1 {
-			rem_uses[picked.in0]--
+		inputs := [picked.in0, picked.in1, picked.in2]!
+		for k := 0; k < inputs.len && k < picked.input_count; k++ {
+			scratch[inputs[k]].uses--
 		}
-		if picked.input_count >= 2 {
-			rem_uses[picked.in1]--
-		}
-		if picked.input_count >= 3 {
-			rem_uses[picked.in2]--
-		}
-		for ei := head[best_id]; ei < head[best_id + 1]; ei++ {
-			ch := edges[ei]
-			indeg[ch]--
-			if indeg[ch] == 0 {
-				ready << ch
+		mut edge := scratch[best_id].head
+		for edge != 0 {
+			ch := (edge - 1) / 3
+			scratch[ch].indegree--
+			if scratch[ch].indegree == 0 {
+				scratch[ready].order = ch
+				ready++
 			}
+			edge = scratch[ch].next[(edge - 1) % 3]
 		}
 	}
 	for i := 0; i < surviving; i++ {
-		dst[i] = staged[i]
+		dst[i] = scratch[surviving - i - 1].order
 	}
 	return count
 }
@@ -955,7 +912,7 @@ pub fn topological_order_with_policy(g &ComputeGraph, policy SchedulingPolicy) !
 	return out
 }
 
-// topological_order_into writes deterministic Kahn topological order into dst without allocating.
+// topological_order_into writes deterministic Kahn topological order into dst.
 pub fn (g &ComputeGraph) topological_order_into(mut dst []int) !int {
 	return g.topological_order_with_policy_into(.min_id_topological, mut dst)
 }

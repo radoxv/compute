@@ -152,6 +152,40 @@ fn test_graph_ops_shape_dtype_and_rewire_atomic() ! {
 	_ = ax
 }
 
+fn test_scheduler_preserves_dst_on_late_cycle_across_workspace_boundary() ! {
+	sizes := [32, 33]!
+	for n in sizes {
+		mut nodes := []GraphNode{len: n}
+		mut dst := []int{len: n + 1, init: -1}
+		defer {
+			unsafe {
+				nodes.free()
+				dst.free()
+			}
+		}
+		nodes[0] = GraphNode{ op: .input }
+		for i := 1; i < n; i++ {
+			nodes[i] = GraphNode{ op: .add, input_count: 2, in0: i - 1, in1: i - 1 }
+		}
+		no_elim := []bool{}
+		nodes[n - 1].in1 = n - 1
+		if _ := schedule_nodes_into(nodes, no_elim, .min_id_topological, 1, mut dst) {
+			assert false, 'self edge after a schedulable prefix must be rejected'
+		} else {
+			check_err_code(err, err_cycle_detected)
+		}
+		for value in dst {
+			assert value == -1
+		}
+		nodes[n - 1].in1 = n - 2
+		assert schedule_nodes_into(nodes, no_elim, .min_id_topological, 1, mut dst)! == n
+		for i := 0; i < n; i++ {
+			assert dst[i] == i
+		}
+		assert dst[n] == -1
+	}
+}
+
 fn test_graph_cycle_self_two_three_and_topo() ! {
 	mut g := new_graph(GraphConfig{ max_nodes: 8 })!
 	defer {
