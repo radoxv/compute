@@ -129,11 +129,11 @@ pub fn (v BackendVTable) validate(desc DeviceDescriptor) ! {
 		|| v.transfer_fn == unsafe { nil } {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'missing required backend alloc/free/transfer callback')
 	}
-	if (desc.capabilities() & (cap_matmul | cap_elementwise | cap_reduction)) != 0
-		&& v.launch_fn == unsafe { nil } {
+	caps := desc.capabilities()
+	if (caps & (cap_matmul | cap_elementwise | cap_reduction)) != 0 && v.launch_fn == unsafe { nil } {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'missing backend launch_fn for compute capabilities')
 	}
-	if (desc.capabilities() & cap_async_fence) != 0
+	if (caps & cap_async_fence) != 0
 		&& (v.fence_poll_fn == unsafe { nil } || v.fence_destroy_fn == unsafe { nil }) {
 		return errors.new_literal(err_invalid_policy, .invalid_input, 'missing backend fence callbacks for cap_async_fence')
 	}
@@ -144,7 +144,7 @@ pub fn (v BackendVTable) validate(desc DeviceDescriptor) ! {
 
 // direct_op_to_abi maps a validated DirectOp to its stable COMPUTE_OP_* wire code.
 pub fn direct_op_to_abi(op DirectOp) !u32 {
-	return match op {
+	code := match op {
 		.add { backend_op_add }
 		.scale { backend_op_scale }
 		.axpy { backend_op_axpy }
@@ -152,13 +152,14 @@ pub fn direct_op_to_abi(op DirectOp) !u32 {
 		.relu { backend_op_relu }
 		.sum { backend_op_sum }
 		.dot { backend_op_dot }
-		.unset { errors.new_literal(err_invalid_policy, .invalid_input, 'unset direct op') }
+		.unset { return errors.new_literal(err_invalid_policy, .invalid_input, 'unset direct op') }
 	}
+	return code
 }
 
 // dtype_to_abi maps a validated tensor.DType to its stable COMPUTE_DTYPE_* wire code.
 pub fn dtype_to_abi(dt tensor.DType) !u32 {
-	return match dt {
+	code := match dt {
 		.f64 { backend_dtype_f64 }
 		.f32 { backend_dtype_f32 }
 		.i64 { backend_dtype_i64 }
@@ -170,24 +171,27 @@ pub fn dtype_to_abi(dt tensor.DType) !u32 {
 		.u16 { backend_dtype_u16 }
 		.u8 { backend_dtype_u8 }
 		.boolean { backend_dtype_bool }
-		.unset { errors.new_literal(err_invalid_policy, .invalid_input, 'unset dtype') }
+		.unset { return errors.new_literal(err_invalid_policy, .invalid_input, 'unset dtype') }
 	}
+	return code
 }
 
 // fp_mode_to_abi maps a validated kernels.FpMode to its stable COMPUTE_FP_MODE_* wire code.
 pub fn fp_mode_to_abi(mode kernels.FpMode) !u32 {
-	return match mode {
+	code := match mode {
 		.strict { backend_fp_mode_strict }
 		.approx { backend_fp_mode_approx }
-		.unset { errors.new_literal(err_invalid_policy, .invalid_input, 'unset fp_mode') }
+		.unset { return errors.new_literal(err_invalid_policy, .invalid_input, 'unset fp_mode') }
 	}
+	return code
 }
 
 // nan_policy_to_abi maps a validated kernels.NanPolicy to its stable COMPUTE_NAN_POLICY_* wire code.
 pub fn nan_policy_to_abi(policy kernels.NanPolicy) !u32 {
-	return match policy {
+	code := match policy {
 		.propagate { backend_nan_policy_propagate }
 		.reject { backend_nan_policy_reject }
-		.unset { errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy') }
+		.unset { return errors.new_literal(err_invalid_policy, .invalid_input, 'unset nan_policy') }
 	}
+	return code
 }

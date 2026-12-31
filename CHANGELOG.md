@@ -4,6 +4,8 @@ All notable changes to `radoxv/compute` are documented in this file.
 
 ## [Unreleased]
 
+- Require 60% line coverage per executable library source file in Linux CI.
+
 ## 0.2.2
 
 - Split execution-plan compilation into private fusion, placement, workspace, and cache phases without changing behavior.
