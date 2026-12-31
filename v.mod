@@ -1,7 +1,7 @@
 Module {
 	name: 'compute'
 	description: 'Capability-based compute devices, explicit transfers, fences, Roofline cost model, and DAG execution planning for V'
-	version: '0.2.1'
+	version: '0.2.2'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/compute'
